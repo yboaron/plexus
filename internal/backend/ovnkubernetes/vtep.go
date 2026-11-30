@@ -13,8 +13,6 @@ import (
 	andv1beta1 "github.com/ovn-kubernetes/plexus/api/administrativenetworkdomain/v1beta1"
 )
 
-const labelManagedBy = "plexus.io/managed-by"
-
 func (b *OVNKubernetesBackend) reconcileVTEP(ctx context.Context, cl client.Client) error {
 	cidrs := make([]vtepv1.CIDR, len(b.config.VTEPCIDRs))
 	for i, c := range b.config.VTEPCIDRs {
@@ -28,7 +26,7 @@ func (b *OVNKubernetesBackend) reconcileVTEP(ctx context.Context, cl client.Clie
 			ObjectMeta: metav1.ObjectMeta{
 				Name: vtepName,
 				Labels: map[string]string{
-					labelManagedBy: "plexus",
+					labelAppManagedBy: managedByPlexus,
 				},
 			},
 			Spec: vtepv1.VTEPSpec{
@@ -45,10 +43,26 @@ func (b *OVNKubernetesBackend) reconcileVTEP(ctx context.Context, cl client.Clie
 	if err != nil {
 		return fmt.Errorf("getting VTEP %q: %w", vtepName, err)
 	}
+	if !isManagedByPlexus(existing.Labels) {
+		return fmt.Errorf("VTEP %q exists but is not managed by Plexus", vtepName)
+	}
+
+	needsUpdate := false
+	if existing.Labels == nil {
+		existing.Labels = make(map[string]string)
+	}
+	if existing.Labels[labelAppManagedBy] != managedByPlexus {
+		existing.Labels[labelAppManagedBy] = managedByPlexus
+		needsUpdate = true
+	}
 
 	if !cidrsEqual(existing.Spec.CIDRs, cidrs) {
 		existing.Spec.CIDRs = cidrs
-		b.log.Info("updating VTEP CIDRs", "name", vtepName)
+		needsUpdate = true
+	}
+
+	if needsUpdate {
+		b.log.Info("updating VTEP", "name", vtepName)
 		if err := cl.Update(ctx, existing); err != nil {
 			return fmt.Errorf("updating VTEP %q: %w", vtepName, err)
 		}
@@ -76,16 +90,20 @@ func (b *OVNKubernetesBackend) deleteVTEP(ctx context.Context, deletingAND strin
 		return nil
 	}
 
-	vtep := &vtepv1.VTEP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: vtepName,
-		},
-	}
-	err := cl.Delete(ctx, vtep)
+	vtep := &vtepv1.VTEP{}
+	err := cl.Get(ctx, client.ObjectKey{Name: vtepName}, vtep)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("getting VTEP %q: %w", vtepName, err)
+	}
+	if !isManagedByPlexus(vtep.Labels) {
+		b.log.Info("skipping VTEP deletion, not managed by Plexus", "name", vtepName)
+		return nil
+	}
+
+	if err := cl.Delete(ctx, vtep, client.Preconditions{UID: &vtep.UID}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting VTEP %q: %w", vtepName, err)
 	}
 	return nil

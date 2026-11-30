@@ -58,6 +58,7 @@ var _ = Describe("cudn.go", func() {
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelNetworkDomain, "prod"))
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelSubnet, "web"))
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelSubnetType, string(andv1beta1.SubnetTypePublic)))
+			Expect(cudn.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			// Both labels matter: labelSubnet alone would also select the
 			// same-named subnet of a different AND.
 			Expect(cudn.Spec.NamespaceSelector.MatchLabels).To(SatisfyAll(

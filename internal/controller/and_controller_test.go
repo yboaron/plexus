@@ -219,7 +219,7 @@ var _ = Describe("ANDReconciler", func() {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "watch-vtep",
 					Labels: map[string]string{
-						"plexus.io/managed-by": "plexus",
+						"app.kubernetes.io/managed-by": "plexus",
 					},
 				},
 				Spec: vtepv1.VTEPSpec{

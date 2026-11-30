@@ -271,6 +271,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			Expect(ns.Labels).To(HaveKeyWithValue(labelNetworkDomain, and.Name))
 			Expect(ns.Labels).To(HaveKeyWithValue(labelSubnet, "web"))
 			Expect(ns.Labels).To(HaveKeyWithValue(labelSubnetType, string(andv1beta1.SubnetTypePublic)))
+			Expect(ns.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(ns.Labels).To(HaveKeyWithValue(labelPrimaryUDN, ""))
 		})
 
@@ -317,8 +318,49 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			ns, err = getNamespace(k8sClient, nsName(and.Name, "web"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ns.Labels).To(HaveKeyWithValue(labelSubnetType, string(andv1beta1.SubnetTypePrivate)))
+			Expect(ns.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			_, hasAnnotation := ns.Annotations[annotationNodeSelector]
 			Expect(hasAnnotation).To(BeFalse())
+		})
+
+		It("refuses to adopt a namespace it does not own", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			foreign := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   nsName(and.Name, "web"),
+					Labels: map[string]string{labelAppManagedBy: "someone-else"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			_, err := b.Reconcile(ctx, and)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
+		})
+
+		It("refuses to adopt a namespace with conflicting ownership labels", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			foreign := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: nsName(and.Name, "web"),
+					Labels: map[string]string{
+						labelAppManagedBy:  "someone-else",
+						labelNetworkDomain: and.Name,
+						labelSubnet:        "web",
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			_, err := b.Reconcile(ctx, and)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
 		})
 	})
 
@@ -333,6 +375,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelNetworkDomain, and.Name))
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelSubnet, "web"))
+			Expect(cudn.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(cudn.Spec.NamespaceSelector.MatchLabels).To(SatisfyAll(
 				HaveKeyWithValue(labelNetworkDomain, and.Name),
 				HaveKeyWithValue(labelSubnet, "web"),
@@ -384,7 +427,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 
 			cudn, err := getCUDN(k8sClient, nsName(and.Name, "web"))
 			Expect(err).NotTo(HaveOccurred())
-			cudn.Labels = map[string]string{}
+			delete(cudn.Labels, labelSubnetType)
 			Expect(k8sClient.Update(ctx, cudn)).To(Succeed())
 
 			_, err = b.Reconcile(ctx, and)
@@ -395,6 +438,90 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelNetworkDomain, and.Name))
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelSubnet, "web"))
 			Expect(cudn.Labels).To(HaveKeyWithValue(labelSubnetType, string(andv1beta1.SubnetTypeIsolated)))
+			Expect(cudn.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
+		})
+
+		It("refuses to adopt a CUDN it does not own", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			subnet := &and.Spec.Subnets[0]
+			foreign := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
+			foreign.Labels = map[string]string{labelAppManagedBy: "someone-else"}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			_, err := b.Reconcile(ctx, and)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
+		})
+
+		It("refuses to adopt a CUDN with mismatched identity labels", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			subnet := &and.Spec.Subnets[0]
+			foreign := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
+			foreign.Labels = map[string]string{
+				labelNetworkDomain: "other-and",
+				labelSubnet:        "web",
+				labelAppManagedBy:  managedByPlexus,
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			err := b.reconcileCUDN(ctx, and, subnet, k8sClient)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
+		})
+
+		It("does not delete a namespace or CUDN it does not own", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			subnet := &and.Spec.Subnets[0]
+
+			ns := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: nsName(and.Name, "web")},
+			}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, ns)
+			})
+
+			cudn := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
+			cudn.Labels = map[string]string{labelAppManagedBy: "someone-else"}
+			Expect(k8sClient.Create(ctx, cudn)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, cudn)
+			})
+
+			_, err := b.vniAllocator.AllocateSubnetVNIs(and.Name, subnet.Name, subnet.Type)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(b.deleteSubnet(ctx, and, subnet, k8sClient)).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: cudn.Name}, cudn)).To(Succeed())
+			// The reservation is kept: the unmanaged CUDN may still use these
+			// VNIs, so reusing them would create an EVPN VNI collision.
+			_, hasMACVNI := b.vniAllocator.allocator.nameIDMap.Load(subnetKey(and.Name, subnet.Name, "macvrf"))
+			Expect(hasMACVNI).To(BeTrue())
+			_, hasIPVNI := b.vniAllocator.allocator.nameIDMap.Load(subnetKey(and.Name, subnet.Name, "ipvrf"))
+			Expect(hasIPVNI).To(BeTrue())
+		})
+
+		It("does not adopt resources from another AND with a colliding name", func() {
+			b := newBackend()
+			prefix := uniqueName("collide")
+			andA := testAND(prefix, testSubnet("b-c", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			andB := testAND(prefix+"-b", testSubnet("c", "10.0.2.0/24", andv1beta1.SubnetTypePublic))
+
+			_, err := b.Reconcile(ctx, andA)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nsName(andA.Name, "b-c")).To(Equal(nsName(andB.Name, "c")))
+
+			_, err = b.Reconcile(ctx, andB)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
 		})
 
 		It("shares the same route target across non-Isolated subnets of one AND", func() {
@@ -497,7 +624,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 
 			ra, err := getRA(k8sClient, and.Name)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(ra.Labels).To(HaveKeyWithValue(labelManagedBy, "plexus"))
+			Expect(ra.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(ra.Labels).To(HaveKeyWithValue(labelNetworkDomain, and.Name))
 			Expect(ra.Spec.TargetVRF).To(Equal("auto"))
 			Expect(ra.Spec.Advertisements).To(Equal([]rav1.AdvertisementType{rav1.PodNetwork}))
@@ -506,6 +633,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			sel := ra.Spec.NetworkSelectors[0].ClusterUserDefinedNetworkSelector
 			Expect(sel).NotTo(BeNil())
 			Expect(sel.NetworkSelector.MatchLabels).To(HaveKeyWithValue(labelNetworkDomain, and.Name))
+			Expect(sel.NetworkSelector.MatchLabels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(sel.NetworkSelector.MatchExpressions).To(HaveLen(1))
 			req := sel.NetworkSelector.MatchExpressions[0]
 			Expect(req.Key).To(Equal(labelSubnetType))
@@ -516,6 +644,64 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 				string(andv1beta1.SubnetTypePublic),
 				string(andv1beta1.SubnetTypePrivate),
 			))
+		})
+
+		It("refuses to adopt a RouteAdvertisements it does not own", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			foreign := b.buildRouteAdvertisements(and)
+			foreign.Labels = map[string]string{labelAppManagedBy: "someone-else"}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			err := b.reconcileRouteAdvertisements(ctx, and, k8sClient)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
+		})
+
+		It("does not treat a network-domain-only RouteAdvertisements as owned", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			foreign := b.buildRouteAdvertisements(and)
+			foreign.Labels = map[string]string{labelNetworkDomain: and.Name}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			err := b.reconcileRouteAdvertisements(ctx, and, k8sClient)
+			Expect(err).To(MatchError(ContainSubstring("not managed by Plexus")))
+		})
+
+		It("does not update RouteAdvertisements when nothing changed", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			Expect(b.reconcileRouteAdvertisements(ctx, and, k8sClient)).To(Succeed())
+
+			ra1, err := getRA(k8sClient, and.Name)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(b.reconcileRouteAdvertisements(ctx, and, k8sClient)).To(Succeed())
+			ra2, err := getRA(k8sClient, and.Name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ra2.ResourceVersion).To(Equal(ra1.ResourceVersion))
+		})
+
+		It("does not delete a RouteAdvertisements it does not own", func() {
+			b := newBackend()
+			and := testAND(uniqueName("and"), testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic))
+			foreign := b.buildRouteAdvertisements(and)
+			foreign.Labels = map[string]string{labelAppManagedBy: "someone-else"}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, foreign)
+			})
+
+			Expect(b.deleteRouteAdvertisementsByName(ctx, and.Name, k8sClient)).To(Succeed())
+
+			_, err := getRA(k8sClient, and.Name)
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("does not create RouteAdvertisements when every subnet is Isolated", func() {
@@ -588,7 +774,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 
 			vtep, err := getVTEP(k8sClient)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(vtep.Labels).To(HaveKeyWithValue(labelManagedBy, "plexus"))
+			Expect(vtep.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(vtep.Spec.Mode).To(Equal(vtepv1.VTEPModeUnmanaged))
 			Expect(vtep.Spec.CIDRs).To(ConsistOf(vtepv1.CIDR("172.18.0.0/16")))
 		})
@@ -672,6 +858,7 @@ var _ = Describe("OVNKubernetesBackend resources", func() {
 			_, err = getCUDN(k8sClient, nsName(and.Name, "web"))
 			Expect(err).NotTo(HaveOccurred())
 		})
+
 	})
 
 	Describe("Delete", func() {

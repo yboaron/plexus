@@ -26,6 +26,7 @@ var _ = Describe("subnet.go", func() {
 				labelNetworkDomain: "prod",
 				labelSubnet:        "web",
 				labelSubnetType:    string(subnetType),
+				labelAppManagedBy:  "plexus",
 				labelPrimaryUDN:    "",
 			}))
 		},
@@ -66,3 +67,70 @@ var _ = Describe("subnet.go", func() {
 		})
 	})
 })
+
+var _ = DescribeTable("isPlexusSubnetResource",
+	func(labels map[string]string, andName, subnetName string, want bool) {
+		Expect(isPlexusSubnetResource(labels, andName, subnetName)).To(Equal(want))
+	},
+	Entry("matching identity labels with standard ownership",
+		map[string]string{
+			labelNetworkDomain: "prod",
+			labelSubnet:        "web",
+			labelAppManagedBy:  managedByPlexus,
+		}, "prod", "web", true),
+	Entry("identity labels without ownership",
+		map[string]string{labelNetworkDomain: "prod", labelSubnet: "web"}, "prod", "web", false),
+	Entry("conflicting ownership",
+		map[string]string{
+			labelNetworkDomain: "prod",
+			labelSubnet:        "web",
+			labelAppManagedBy:  "other",
+		}, "prod", "web", false),
+	Entry("domain mismatch",
+		map[string]string{
+			labelNetworkDomain: "prod",
+			labelSubnet:        "web",
+			labelAppManagedBy:  managedByPlexus,
+		}, "other", "web", false),
+	Entry("subnet mismatch",
+		map[string]string{
+			labelNetworkDomain: "prod",
+			labelSubnet:        "web",
+			labelAppManagedBy:  managedByPlexus,
+		}, "prod", "db", false),
+	Entry("cross-AND name collision",
+		map[string]string{
+			labelNetworkDomain: "p",
+			labelSubnet:        "b-c",
+			labelAppManagedBy:  managedByPlexus,
+		}, "p-b", "c", false),
+	Entry("partial identity can be repaired",
+		map[string]string{
+			labelNetworkDomain: "prod",
+			labelAppManagedBy:  managedByPlexus,
+		}, "prod", "web", true),
+	Entry("partial subnet identity can be repaired",
+		map[string]string{
+			labelSubnet:       "web",
+			labelAppManagedBy: managedByPlexus,
+		}, "prod", "web", true),
+	Entry("partial identity mismatch is rejected",
+		map[string]string{
+			labelNetworkDomain: "other",
+			labelAppManagedBy:  managedByPlexus,
+		}, "prod", "web", false),
+	Entry("managed-by only is not ownership proof",
+		map[string]string{labelAppManagedBy: managedByPlexus}, "prod", "web", false),
+	Entry("no labels",
+		nil, "prod", "web", false),
+)
+
+var _ = DescribeTable("isManagedByPlexus",
+	func(labels map[string]string, want bool) {
+		Expect(isManagedByPlexus(labels)).To(Equal(want))
+	},
+	Entry("nil", nil, false),
+	Entry("standard", map[string]string{labelAppManagedBy: managedByPlexus}, true),
+	Entry("standard other", map[string]string{labelAppManagedBy: "other"}, false),
+	Entry("legacy label alone is not ownership", map[string]string{"plexus.io/managed-by": managedByPlexus}, false),
+)

@@ -25,7 +25,15 @@ import (
 	"github.com/ovn-kubernetes/plexus/internal/multicluster"
 )
 
-const finalizerName = "plexus.io/and-protection"
+const (
+	finalizerName = "plexus.io/and-protection"
+
+	// vtepManagedByLabel is the Kubernetes ownership label used on VTEPs.
+	// The controller is Kubernetes/OVN-K specific; the backend interface itself
+	// stays free of Kubernetes-specific ownership metadata.
+	vtepManagedByLabel  = "app.kubernetes.io/managed-by"
+	vtepManagedByPlexus = "plexus"
+)
 
 // ANDReconciler reconciles AdministrativeNetworkDomain resources.
 //
@@ -153,7 +161,7 @@ func andNameFromLabels(_ context.Context, obj client.Object) []reconcile.Request
 }
 
 func (r *ANDReconciler) plexusVTEPToANDs(ctx context.Context, obj client.Object) []reconcile.Request {
-	if obj.GetLabels()["plexus.io/managed-by"] != "plexus" {
+	if obj.GetLabels()[vtepManagedByLabel] != vtepManagedByPlexus {
 		return nil
 	}
 	var andList v1beta1.AdministrativeNetworkDomainList

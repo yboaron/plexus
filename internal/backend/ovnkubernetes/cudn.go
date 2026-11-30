@@ -79,6 +79,7 @@ func (b *OVNKubernetesBackend) buildCUDN(
 				labelNetworkDomain: and.Name,
 				labelSubnet:        subnet.Name,
 				labelSubnetType:    string(subnetType),
+				labelAppManagedBy:  managedByPlexus,
 			},
 		},
 		Spec: udnv1.ClusterUserDefinedNetworkSpec{
@@ -129,6 +130,10 @@ func (b *OVNKubernetesBackend) reconcileCUDN(
 	}
 	if err != nil {
 		return fmt.Errorf("getting CUDN %q: %w", name, err)
+	}
+
+	if !isPlexusSubnetResource(existing.Labels, and.Name, subnet.Name) {
+		return fmt.Errorf("CUDN %q exists but is not managed by Plexus", name)
 	}
 
 	if err := b.reserveVNIsFromExistingCUDN(and.Name, subnet.Name, existing); err != nil {
@@ -184,6 +189,7 @@ func (b *OVNKubernetesBackend) updateCUDNLabels(
 		labelNetworkDomain: and.Name,
 		labelSubnet:        subnet.Name,
 		labelSubnetType:    string(subnet.Type),
+		labelAppManagedBy:  managedByPlexus,
 	}
 
 	needsUpdate := false
@@ -216,14 +222,23 @@ func (b *OVNKubernetesBackend) deleteCUDN(
 ) error {
 	name := cudnName(and, subnet)
 
-	cudn := &udnv1.ClusterUserDefinedNetwork{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-		},
+	cudn := &udnv1.ClusterUserDefinedNetwork{}
+	err := cl.Get(ctx, client.ObjectKey{Name: name}, cudn)
+	if apierrors.IsNotFound(err) {
+		b.vniAllocator.ReleaseSubnetVNIs(and.Name, subnet.Name)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("getting CUDN %q: %w", name, err)
+	}
+	if !isPlexusSubnetResource(cudn.Labels, and.Name, subnet.Name) {
+		b.log.Info("skipping CUDN deletion, not managed by Plexus", "cudn", name)
+		// Keep the reservation: the unmanaged CUDN may still reference these
+		// VNIs, and reusing them would create an EVPN VNI collision.
+		return nil
 	}
 
-	err := cl.Delete(ctx, cudn)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err := cl.Delete(ctx, cudn, client.Preconditions{UID: &cudn.UID}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting CUDN %q: %w", name, err)
 	}
 

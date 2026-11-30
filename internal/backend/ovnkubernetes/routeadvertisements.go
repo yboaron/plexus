@@ -3,6 +3,7 @@ package ovnkubernetes
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,15 +48,26 @@ func (b *OVNKubernetesBackend) reconcileRouteAdvertisements(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("getting RouteAdvertisements %q: %w", name, err)
 	}
+	if !isPlexusRouteAdvertisements(existing.Labels) {
+		return fmt.Errorf("RouteAdvertisements %q exists but is not managed by Plexus", name)
+	}
 
 	desired := b.buildRouteAdvertisements(and)
-	existing.Spec = desired.Spec
+	needsUpdate := !reflect.DeepEqual(existing.Spec, desired.Spec)
 	if existing.Labels == nil {
 		existing.Labels = make(map[string]string)
 	}
 	for k, v := range desired.Labels {
-		existing.Labels[k] = v
+		if existing.Labels[k] != v {
+			existing.Labels[k] = v
+			needsUpdate = true
+		}
 	}
+	if !needsUpdate {
+		return nil
+	}
+
+	existing.Spec = desired.Spec
 	b.log.Info("updating RouteAdvertisements", "name", name)
 	if err := cl.Update(ctx, existing); err != nil {
 		return fmt.Errorf("updating RouteAdvertisements %q: %w", name, err)
@@ -69,7 +81,7 @@ func (b *OVNKubernetesBackend) buildRouteAdvertisements(and *v1beta1.Administrat
 		ObjectMeta: metav1.ObjectMeta{
 			Name: raName(and),
 			Labels: map[string]string{
-				labelManagedBy:     "plexus",
+				labelAppManagedBy:  managedByPlexus,
 				labelNetworkDomain: and.Name,
 			},
 		},
@@ -82,6 +94,7 @@ func (b *OVNKubernetesBackend) buildRouteAdvertisements(and *v1beta1.Administrat
 						NetworkSelector: metav1.LabelSelector{
 							MatchLabels: map[string]string{
 								labelNetworkDomain: and.Name,
+								labelAppManagedBy:  managedByPlexus,
 							},
 							MatchExpressions: []metav1.LabelSelectorRequirement{
 								{
@@ -106,16 +119,20 @@ func (b *OVNKubernetesBackend) deleteRouteAdvertisements(ctx context.Context, an
 }
 
 func (b *OVNKubernetesBackend) deleteRouteAdvertisementsByName(ctx context.Context, name string, cl client.Client) error {
-	ra := &rav1.RouteAdvertisements{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-		},
-	}
-	err := cl.Delete(ctx, ra)
+	ra := &rav1.RouteAdvertisements{}
+	err := cl.Get(ctx, client.ObjectKey{Name: name}, ra)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("getting RouteAdvertisements %q: %w", name, err)
+	}
+	if !isPlexusRouteAdvertisements(ra.Labels) {
+		b.log.Info("skipping RouteAdvertisements deletion, not managed by Plexus", "name", name)
+		return nil
+	}
+
+	if err := cl.Delete(ctx, ra, client.Preconditions{UID: &ra.UID}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting RouteAdvertisements %q: %w", name, err)
 	}
 	return nil

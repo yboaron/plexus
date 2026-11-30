@@ -119,6 +119,28 @@ startup and `-race` dominate the unit-test lane.
 - Apache 2.0 license
 - Follows ovn-kubernetes commit message conventions
 
+## OVN-Kubernetes Backend: Resource Ownership
+
+These conventions apply to the OVN-Kubernetes backend and its controller.
+Other backends own their platform-native resource model and ownership
+metadata; the backend interface itself does not require Kubernetes labels.
+
+- Plexus marks every Kubernetes resource it creates with
+  `app.kubernetes.io/managed-by: plexus`.
+- Namespaces and CUDNs also carry `plexus.io/network-domain`,
+  `plexus.io/subnet`, and `plexus.io/subnet-type`.
+- RouteAdvertisements carry `plexus.io/network-domain`.
+- The shared VTEP carries no domain/subnet identity labels because it is
+  used by every AND.
+- Plexus verifies ownership before updating or deleting a resource. Every
+  resource requires `app.kubernetes.io/managed-by: plexus`. Namespaces and
+  CUDNs additionally require at least one matching identity label, and any
+  identity label present must match the AND/subnet. The network-domain label
+  on a RouteAdvertisements is identity metadata, not ownership proof. Plexus
+  does not adopt or delete resources it does not own.
+- Other tools should treat Plexus-managed resources as read-only for spec and
+  connectivity changes.
+
 ## Architecture
 
 ```

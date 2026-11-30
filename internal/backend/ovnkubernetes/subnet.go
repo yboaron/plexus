@@ -18,6 +18,9 @@ const (
 	labelNetworkDomain = "plexus.io/network-domain"
 	labelSubnet        = "plexus.io/subnet"
 	labelSubnetType    = "plexus.io/subnet-type"
+	labelAppManagedBy  = "app.kubernetes.io/managed-by"
+
+	managedByPlexus = "plexus"
 
 	labelPrimaryUDN = "k8s.ovn.org/primary-user-defined-network"
 
@@ -36,6 +39,7 @@ func desiredLabels(and *v1beta1.AdministrativeNetworkDomain, subnet *v1beta1.Sub
 		labelNetworkDomain: and.Name,
 		labelSubnet:        subnet.Name,
 		labelSubnetType:    string(subnet.Type),
+		labelAppManagedBy:  managedByPlexus,
 		labelPrimaryUDN:    "",
 	}
 }
@@ -98,6 +102,10 @@ func (b *OVNKubernetesBackend) reconcileSubnet(ctx context.Context, and *v1beta1
 		return fmt.Errorf("getting namespace %q: %w", nsName, err)
 	}
 
+	if !isPlexusSubnetResource(existing.Labels, and.Name, subnet.Name) {
+		return fmt.Errorf("namespace %q exists but is not managed by Plexus", nsName)
+	}
+
 	if err := b.reconcileNamespaceMetadata(ctx, existing, labels, annotations, cl); err != nil {
 		return err
 	}
@@ -149,6 +157,40 @@ func (b *OVNKubernetesBackend) reconcileNamespaceMetadata(
 	return nil
 }
 
+// isPlexusSubnetResource reports whether an existing namespace or CUDN belongs
+// to Plexus. It requires the standard ownership label and at least one matching
+// identity label; a missing identity label can be repaired.
+func isPlexusSubnetResource(labels map[string]string, andName, subnetName string) bool {
+	if labels[labelAppManagedBy] != managedByPlexus {
+		return false
+	}
+
+	domain, hasDomain := labels[labelNetworkDomain]
+	subnet, hasSubnet := labels[labelSubnet]
+	if !hasDomain && !hasSubnet {
+		return false
+	}
+	if hasDomain && (andName == "" || domain != andName) {
+		return false
+	}
+	if hasSubnet && (subnetName == "" || subnet != subnetName) {
+		return false
+	}
+	return true
+}
+
+// isManagedByPlexus reports whether the labels mark a resource as owned by
+// Plexus.
+func isManagedByPlexus(labels map[string]string) bool {
+	return labels[labelAppManagedBy] == managedByPlexus
+}
+
+// isPlexusRouteAdvertisements reports whether an existing RouteAdvertisements
+// resource belongs to Plexus.
+func isPlexusRouteAdvertisements(labels map[string]string) bool {
+	return isManagedByPlexus(labels)
+}
+
 // deleteSubnet removes the CUDN (cluster-scoped, not cascade-deleted) and
 // then the namespace for the given subnet.
 func (b *OVNKubernetesBackend) deleteSubnet(ctx context.Context, and *v1beta1.AdministrativeNetworkDomain, subnet *v1beta1.Subnet, cl client.Client) error {
@@ -157,17 +199,20 @@ func (b *OVNKubernetesBackend) deleteSubnet(ctx context.Context, and *v1beta1.Ad
 	}
 
 	nsName := namespaceName(and, subnet)
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: nsName,
-		},
-	}
-
-	err := cl.Delete(ctx, ns)
+	ns := &corev1.Namespace{}
+	err := cl.Get(ctx, client.ObjectKey{Name: nsName}, ns)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("getting namespace %q: %w", nsName, err)
+	}
+	if !isPlexusSubnetResource(ns.Labels, and.Name, subnet.Name) {
+		b.log.Info("skipping namespace deletion, not managed by Plexus", "namespace", nsName)
+		return nil
+	}
+
+	if err := cl.Delete(ctx, ns, client.Preconditions{UID: &ns.UID}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting namespace %q: %w", nsName, err)
 	}
 	return nil

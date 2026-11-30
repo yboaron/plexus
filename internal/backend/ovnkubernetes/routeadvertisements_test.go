@@ -26,7 +26,7 @@ var _ = Describe("routeadvertisements.go", func() {
 			ra := b.buildRouteAdvertisements(and)
 
 			Expect(ra.Name).To(Equal("prod"))
-			Expect(ra.Labels).To(HaveKeyWithValue(labelManagedBy, "plexus"))
+			Expect(ra.Labels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(ra.Labels).To(HaveKeyWithValue(labelNetworkDomain, "prod"))
 			Expect(ra.Spec.TargetVRF).To(Equal("auto"))
 			Expect(ra.Spec.Advertisements).To(Equal([]rav1.AdvertisementType{rav1.PodNetwork}))
@@ -35,6 +35,7 @@ var _ = Describe("routeadvertisements.go", func() {
 			Expect(ra.Spec.NetworkSelectors[0].NetworkSelectionType).To(Equal(crdtypes.ClusterUserDefinedNetworks))
 			sel := ra.Spec.NetworkSelectors[0].ClusterUserDefinedNetworkSelector
 			Expect(sel.NetworkSelector.MatchLabels).To(HaveKeyWithValue(labelNetworkDomain, "prod"))
+			Expect(sel.NetworkSelector.MatchLabels).To(HaveKeyWithValue(labelAppManagedBy, managedByPlexus))
 			Expect(sel.NetworkSelector.MatchExpressions).To(ContainElement(metav1.LabelSelectorRequirement{
 				Key:      labelSubnetType,
 				Operator: metav1.LabelSelectorOpIn,
