@@ -56,6 +56,35 @@ make lint        # Format + vet + golangci-lint
 make docker-build
 ```
 
+## AI-Assisted Development
+
+The [ybai-toolbox](https://github.com/yboaron/ybai-toolbox) skills are
+available for Plexus development. Run these inside a Claude Code session from
+the repo root.
+
+| Command | When to use |
+|---|---|
+| `/ybai-code-loop --issue <N>` | Implement a GitHub issue autonomously — Claude codes, tests, and self-reviews |
+| `/ybai-code-loop <description>` | Same, with a plain-text task instead of an issue |
+| `/ybai-code-review` | Review your local diff before pushing |
+| `/ybai-code-review --pr <N>` | Review any open PR (yours or a contributor's) |
+
+**Examples:**
+```bash
+# Implement an issue overnight
+/ybai-code-loop --issue 42
+
+# Review your current changes
+/ybai-code-review
+
+# Review a contributor's PR
+/ybai-code-review --pr 7
+```
+
+The code loop creates a branch, runs `go build/test/vet` after every change,
+and iterates until review passes. It hands you a branch to inspect and push —
+it never pushes or opens PRs on its own.
+
 ## Documentation
 
 - [CLI Reference](docs/cli.md) — full command reference for `plexus` / `kubectl plexus`
