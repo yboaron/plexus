@@ -156,6 +156,44 @@ plexus version v0.1.0 (commit: a1b2c3d)
 
 Version and commit are extracted from module information stored in the binary.
 
+### `plexus observability`
+
+Render NetObserv observability manifests from the
+AdministrativeNetworkDomains and the Plexus cluster inventory. The hub-side
+command writes one `FlowCollector` per cluster, `placement.json`, and the
+Grafana dashboard JSON.
+
+```bash
+plexus observability render [flags]
+```
+
+**Flags:**
+
+| Flag | Description |
+|------|-------------|
+| `--and <name>` | AND names to render (repeatable; default: all) |
+| `--inventory-namespace <ns>` | Namespace holding cluster Secrets (default `plexus-system`) |
+| `--netobserv-namespace <ns>` | FlowCollector/operator namespace (default `netobserv`) |
+| `--loki-url <url>` | Central Loki base URL (required) |
+| `--sampling <int>` | eBPF sampling ratio (default `1`, demo only) |
+| `--cross-cluster-labels` | Label sibling subnets of ANDs present on the cluster (default `true`) |
+| `--hub-label <key=value>` | Labels for the hub in availability-zone matching (repeatable) |
+| `--out-dir <path>` | Output directory (default `./out/observability`) |
+
+**Examples:**
+
+```bash
+plexus observability render \
+  --loki-url http://<hub-ip>:31000 \
+  --out-dir ./out/observability
+plexus observability render --and blue --and green \
+  --loki-url http://<hub-ip>:31000 --cross-cluster-labels=false
+```
+
+The output directory is created if needed. Files are written atomically with
+mode `0644`. The command fails on an empty `--loki-url`, when no AND matches,
+on duplicate cluster names, and on overlapping CIDRs.
+
 ## Using with kubectl
 
 When `kubectl-plexus` is on your `PATH`, all commands work as kubectl
