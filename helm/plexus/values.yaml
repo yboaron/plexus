@@ -7,6 +7,10 @@ replicas: 1
 
 leaderElection: false
 
+# Optional scheduling constraints for the controller pod.
+nodeSelector: {}
+tolerations: []
+
 # Namespace to look for spoke cluster Secrets.
 # Empty string means all namespaces.
 clusterSecretNamespace: "plexus-system"
