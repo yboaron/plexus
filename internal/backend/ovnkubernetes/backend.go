@@ -47,6 +47,12 @@ func (b *OVNKubernetesBackend) Reconcile(ctx context.Context, and *v1beta1.Admin
 	subnets := and.Spec.Subnets
 	b.log.Info("reconciling AND", "name", and.Name, "subnets", len(subnets))
 
+	// Rebuild VNI state from all existing CUDNs before allocating any new
+	// VNI. This keeps restart recovery order-independent.
+	if err := b.reserveExistingVNIs(ctx); err != nil {
+		return backend.Result{}, fmt.Errorf("rebuilding VNI allocator: %w", err)
+	}
+
 	for i := range subnets {
 		subnet := &subnets[i]
 		clusters, err := b.targetClusters(subnet)

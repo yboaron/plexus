@@ -147,6 +147,43 @@ func (b *OVNKubernetesBackend) reconcileCUDN(
 	return nil
 }
 
+// reserveExistingVNIs rebuilds the in-memory VNI allocator from every
+// Plexus-managed CUDN across the fleet before any new allocation.
+//
+// Without this pre-pass, a controller restart is order-dependent: if a
+// subnet's CUDN exists on one cluster but is missing on another, reconciling
+// the missing cluster first allocates a fresh VNI before the existing CUDNs
+// are reserved, which can steal a VNI from another subnet.
+func (b *OVNKubernetesBackend) reserveExistingVNIs(ctx context.Context) error {
+	clusters, err := b.inventory.AllClusters()
+	if err != nil {
+		return fmt.Errorf("listing clusters: %w", err)
+	}
+
+	for _, ci := range clusters {
+		var cudns udnv1.ClusterUserDefinedNetworkList
+		if err := ci.Client.List(ctx, &cudns); err != nil {
+			return fmt.Errorf("listing CUDNs on cluster %q: %w", ci.Name, err)
+		}
+		for i := range cudns.Items {
+			cudn := &cudns.Items[i]
+			if cudn.Labels[labelAppManagedBy] != managedByPlexus {
+				continue
+			}
+			andName := cudn.Labels[labelNetworkDomain]
+			subnetName := cudn.Labels[labelSubnet]
+			if andName == "" || subnetName == "" {
+				continue
+			}
+			if err := b.reserveVNIsFromExistingCUDN(andName, subnetName, cudn); err != nil {
+				return fmt.Errorf("cluster %q CUDN %q: %w", ci.Name, cudn.Name, err)
+			}
+		}
+	}
+
+	return nil
+}
+
 // reserveVNIsFromExistingCUDN reads VNIs from an existing CUDN's EVPN
 // config and reserves them in the allocator. This rebuilds allocator
 // state on controller restart.
