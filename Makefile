@@ -155,3 +155,37 @@ kind-multi: ## Create a multi-cluster (hub + 1 spoke) Plexus dev environment
 .PHONY: kind-delete
 kind-delete: ## Tear down all Plexus KIND clusters
 	@contrib/plexus-kind-multi.sh --delete 2>/dev/null; contrib/plexus-kind.sh --delete 2>/dev/null; true
+
+##@ Observability
+
+LOKI_URL ?= http://loki.monitoring.svc.cluster.local:3100
+OBSERVABILITY_OUT_DIR ?= out/observability
+SPOKES ?= 1
+
+.PHONY: observability-dashboard
+observability-dashboard: ## Copy the source-of-truth Grafana dashboard into the embedded package
+	cp contrib/netobserv/dashboard-plexus.json internal/observability/dashboard-plexus.json
+
+.PHONY: observability-render
+observability-render: ## Render per-cluster FlowCollectors, placement.json, and the dashboard (override LOKI_URL)
+	go run ./cmd/kubectl-plexus observability render --loki-url $(LOKI_URL) --out-dir $(OBSERVABILITY_OUT_DIR)
+
+OBSERVABILITY_LOKI_URL ?= http://172.18.0.2:31000
+AND ?= .*
+WINDOW ?= 15m
+
+.PHONY: observability-topology
+observability-topology: ## Export the observed subnet topology as DOT/SVG (override OBSERVABILITY_LOKI_URL, AND, WINDOW)
+	python3 contrib/netobserv/topology-dot.py --loki-url $(OBSERVABILITY_LOKI_URL) --and '$(AND)' --window $(WINDOW) --placement $(OBSERVABILITY_OUT_DIR)/placement.json --vnis $(OBSERVABILITY_OUT_DIR)/vnis.json --out $(OBSERVABILITY_OUT_DIR)/topology.dot --svg
+
+.PHONY: kind-observability
+kind-observability: ## Install/update local Loki, NetObserv, Grafana, FlowCollectors, and hub aggregation
+	OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-netobserv.sh
+
+.PHONY: kind-observability-delete
+kind-observability-delete: ## Uninstall the observability stack (keeps kind clusters)
+	contrib/plexus-netobserv.sh --delete
+
+.PHONY: kind-observability-recreate
+kind-observability-recreate: ## Delete kind clusters, recreate them, and install the full observability stack
+	OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-netobserv.sh --recreate --spokes $(SPOKES)

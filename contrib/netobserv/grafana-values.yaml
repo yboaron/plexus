@@ -1,0 +1,30 @@
+# Hub-side Grafana for the Plexus observability PoC.
+# The admin password is passed by the installer via --set. The Loki datasource
+# points at the central Loki service installed in the monitoring namespace.
+service:
+  type: ClusterIP
+  port: 3000
+# The live topology panel is an <img> served by the hub topology API.
+# Allow the text panel to render it.
+grafana.ini:
+  security:
+    disable_sanitize_html: true
+# Import dashboards from ConfigMaps labelled grafana_dashboard=1. The
+# installer (or contrib/plexus-netobserv.sh) creates the plexus-dashboard
+# ConfigMap from the rendered dashboard JSON.
+sidecar:
+  dashboards:
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"
+    searchNamespace: monitoring
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki.monitoring.svc.cluster.local:3100
+        isDefault: true

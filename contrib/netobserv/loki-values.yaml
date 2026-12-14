@@ -1,0 +1,32 @@
+# Central Loki for the Plexus observability PoC.
+# Single-binary, filesystem storage, no object store, no auth. The chart runs
+# the container with a read-only root filesystem, so /var/loki is an emptyDir.
+deploymentMode: SingleBinary
+fullnameOverride: loki
+loki:
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  useTestSchema: true
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: false
+  extraVolumes:
+    - name: loki-data
+      emptyDir: {}
+  extraVolumeMounts:
+    - name: loki-data
+      mountPath: /var/loki
+write:
+  replicas: 0
+read:
+  replicas: 0
+backend:
+  replicas: 0
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
