@@ -9,6 +9,7 @@ import (
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
 
 	andv1beta1 "github.com/ovn-kubernetes/plexus/api/administrativenetworkdomain/v1beta1"
+	configv1beta1 "github.com/ovn-kubernetes/plexus/api/plexuscontrollerconfig/v1beta1"
 )
 
 var _ = Describe("cudn.go", func() {
@@ -69,6 +70,7 @@ var _ = Describe("cudn.go", func() {
 			Expect(cudn.Spec.Network.Transport).To(Equal(udnv1.TransportOptionEVPN))
 			Expect(cudn.Spec.Network.Layer2.Role).To(Equal(udnv1.NetworkRolePrimary))
 			Expect(cudn.Spec.Network.Layer2.Subnets).To(ConsistOf(udnv1.CIDR("10.0.1.0/24")))
+			Expect(cudn.Spec.Network.Layer2.IPAM).To(BeNil(), "built-in IPAM must be left unset when ExternalIPAM is not configured")
 			Expect(cudn.Spec.Network.EVPN.VTEP).To(Equal(vtepName))
 			Expect(cudn.Spec.Network.EVPN.MACVRF.VNI).To(Equal(int32(4096)))
 			Expect(cudn.Spec.Network.EVPN.IPVRF.VNI).To(Equal(int32(4097)))
@@ -87,6 +89,37 @@ var _ = Describe("cudn.go", func() {
 			cudn := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
 			Expect(cudn.Spec.Network.EVPN.IPVRF).NotTo(BeNil())
 			Expect(cudn.Spec.Network.EVPN.IPVRF.VNI).To(Equal(int32(4097)))
+		})
+
+		It("renders external IPAM into the CUDN when configured", func() {
+			b.config.ExternalIPAM = &configv1beta1.ExternalIPAMConfig{
+				Name:           "atlas-ipam-dev",
+				URL:            "http://172.18.0.1:9500",
+				CABundle:       []byte("test-ca"),
+				TimeoutSeconds: 7,
+			}
+			subnet := testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic)
+			cudn := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
+
+			Expect(cudn.Spec.Network.Layer2.IPAM).NotTo(BeNil())
+			Expect(cudn.Spec.Network.Layer2.IPAM.Mode).To(Equal(udnv1.IPAMExternal))
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM).NotTo(BeNil())
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM.Name).To(Equal("atlas-ipam-dev"))
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM.URL).To(Equal("http://172.18.0.1:9500"))
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM.CABundle).To(Equal([]byte("test-ca")))
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM.TimeoutSeconds).To(Equal(int32(7)))
+		})
+
+		It("defaults the external IPAM timeout to 5 seconds", func() {
+			b.config.ExternalIPAM = &configv1beta1.ExternalIPAMConfig{
+				Name: "atlas-ipam-dev",
+				URL:  "http://172.18.0.1:9500",
+			}
+			subnet := testSubnet("web", "10.0.1.0/24", andv1beta1.SubnetTypePublic)
+			cudn := b.buildCUDN(and, subnet, SubnetVNIs{MACVRF: 4096, IPVRF: 4097})
+
+			Expect(cudn.Spec.Network.Layer2.IPAM).NotTo(BeNil())
+			Expect(cudn.Spec.Network.Layer2.IPAM.ExternalIPAM.TimeoutSeconds).To(Equal(int32(5)))
 		})
 	})
 })

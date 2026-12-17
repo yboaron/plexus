@@ -137,6 +137,49 @@ var _ = Describe("PlexusControllerConfig", func() {
 		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
 	})
 
+	It("accepts an external IPAM configuration and defaults its timeout", func() {
+		created = testConfig("plexus-external-ipam", testVTEPCIDR)
+		created.Spec.OVNKubernetes.ExternalIPAM = &v1beta1.ExternalIPAMConfig{
+			Name: "atlas-ipam-dev",
+			URL:  "http://172.18.0.1:9500",
+		}
+		Expect(k8sClient.Create(ctx, created)).To(Succeed())
+		Expect(created.Spec.OVNKubernetes.ExternalIPAM.TimeoutSeconds).To(Equal(int32(5)))
+	})
+
+	It("rejects an external IPAM URL without an http(s) scheme", func() {
+		cfg := testConfig("plexus-bad-external-ipam-url", testVTEPCIDR)
+		cfg.Spec.OVNKubernetes.ExternalIPAM = &v1beta1.ExternalIPAMConfig{
+			Name: "atlas-ipam-dev",
+			URL:  "172.18.0.1:9500",
+		}
+		err := k8sClient.Create(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
+	})
+
+	It("rejects an external IPAM configuration without a name", func() {
+		cfg := testConfig("plexus-external-ipam-no-name", testVTEPCIDR)
+		cfg.Spec.OVNKubernetes.ExternalIPAM = &v1beta1.ExternalIPAMConfig{
+			URL: "http://172.18.0.1:9500",
+		}
+		err := k8sClient.Create(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
+	})
+
+	It("rejects an external IPAM timeout above 60 seconds", func() {
+		cfg := testConfig("plexus-external-ipam-bad-timeout", testVTEPCIDR)
+		cfg.Spec.OVNKubernetes.ExternalIPAM = &v1beta1.ExternalIPAMConfig{
+			Name:           "atlas-ipam-dev",
+			URL:            "http://172.18.0.1:9500",
+			TimeoutSeconds: 61,
+		}
+		err := k8sClient.Create(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
+	})
+
 	Describe("DeepCopy", func() {
 		It("deep copies PlexusControllerConfig without sharing references", func() {
 			original := testConfig("plexus", testVTEPCIDR, testVTEPCIDRIPv6)

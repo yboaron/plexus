@@ -72,6 +72,26 @@ func (b *OVNKubernetesBackend) buildCUDN(
 		}
 	}
 
+	layer2Config := &udnv1.Layer2Config{
+		Role:    udnv1.NetworkRolePrimary,
+		Subnets: cidrs,
+	}
+	if b.config != nil && b.config.ExternalIPAM != nil {
+		timeoutSeconds := b.config.ExternalIPAM.TimeoutSeconds
+		if timeoutSeconds == 0 {
+			timeoutSeconds = 5
+		}
+		layer2Config.IPAM = &udnv1.IPAMConfig{
+			Mode: udnv1.IPAMExternal,
+			ExternalIPAM: &udnv1.ExternalIPAMConfig{
+				Name:           b.config.ExternalIPAM.Name,
+				URL:            b.config.ExternalIPAM.URL,
+				CABundle:       b.config.ExternalIPAM.CABundle,
+				TimeoutSeconds: timeoutSeconds,
+			},
+		}
+	}
+
 	return &udnv1.ClusterUserDefinedNetwork{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: cudnName(and, subnet),
@@ -92,11 +112,8 @@ func (b *OVNKubernetesBackend) buildCUDN(
 			Network: udnv1.NetworkSpec{
 				Topology:  udnv1.NetworkTopologyLayer2,
 				Transport: udnv1.TransportOptionEVPN,
-				Layer2: &udnv1.Layer2Config{
-					Role:    udnv1.NetworkRolePrimary,
-					Subnets: cidrs,
-				},
-				EVPN: evpnConfig,
+				Layer2:    layer2Config,
+				EVPN:      evpnConfig,
 			},
 		},
 	}
