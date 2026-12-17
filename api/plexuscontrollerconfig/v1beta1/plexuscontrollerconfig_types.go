@@ -70,6 +70,54 @@ type OVNKubernetesConfig struct {
 	// +kubebuilder:validation:XValidation:rule="size(self.matchLabels) > 0 || size(self.matchExpressions) > 0",message="frrConfigurationSelector must specify at least one matchLabel or matchExpression"
 	// +required
 	FRRConfigurationSelector metav1.LabelSelector `json:"frrConfigurationSelector,omitempty"`
+
+	// externalIPAM configures delegation of pod IP allocation to an external
+	// IPAM service for every CUDN Plexus creates. When omitted, the
+	// OVN-Kubernetes built-in per-node IPAM is used.
+	//
+	// This follows the OKEP-6831 external IPAM direction. It is currently a
+	// PoC-scoped field: the upstream API is still evolving.
+	//
+	// +optional
+	ExternalIPAM *ExternalIPAMConfig `json:"externalIPAM,omitempty"`
+}
+
+// ExternalIPAMConfig defines the connection parameters for the external IPAM
+// service used by the OVN-Kubernetes backend. It mirrors the CUDN layer2
+// `ipam.externalIPAM` fields: it is a connection descriptor only, not a
+// per-cluster credential.
+type ExternalIPAMConfig struct {
+	// name is a human-readable identifier for the external IPAM plugin
+	// instance. It is used in logs and status messages.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name,omitempty"`
+
+	// url is the base URL of the external IPAM plugin HTTP endpoint. It must
+	// be reachable from each cluster's node network namespace.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https?://`
+	// +required
+	URL string `json:"url,omitempty"`
+
+	// caBundle is a PEM-encoded CA certificate bundle used to verify the
+	// plugin's TLS certificate. It is base64-encoded in the API object.
+	//
+	// +optional
+	CABundle []byte `json:"caBundle,omitempty"`
+
+	// timeoutSeconds is the maximum time to wait for a response from the
+	// plugin. Defaults to 5 seconds.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=60
+	// +kubebuilder:default=5
+	// +optional
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
 }
 
 // PlexusControllerConfigList contains a list of PlexusControllerConfig resources.

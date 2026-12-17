@@ -34,3 +34,12 @@ ovnKubernetes:
   # that RouteAdvertisements reference for BGP peering.
   frrConfigurationSelector:
     matchLabels: {}
+
+  # Optional external IPAM service (OKEP-6831). When set, Plexus renders
+  # ipam.mode: External into every CUDN. Leave the map empty to use the
+  # OVN-Kubernetes built-in IPAM.
+  externalIPAM: {}
+  #  name: atlas-ipam-dev
+  #  url: http://172.18.0.1:9500
+  #  caBundle: ""       # PEM-encoded CA bundle, only needed for HTTPS
+  #  timeoutSeconds: 5

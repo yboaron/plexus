@@ -11,3 +11,16 @@ spec:
     {{- end }}
     frrConfigurationSelector:
       {{- toYaml .Values.ovnKubernetes.frrConfigurationSelector | nindent 6 }}
+    {{- with .Values.ovnKubernetes.externalIPAM }}
+    {{- if .url }}
+    externalIPAM:
+      name: {{ required "ovnKubernetes.externalIPAM.name is required when url is set" .name | quote }}
+      url: {{ .url | quote }}
+      {{- with .caBundle }}
+      caBundle: {{ . | b64enc | quote }}
+      {{- end }}
+      {{- with .timeoutSeconds }}
+      timeoutSeconds: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- end }}

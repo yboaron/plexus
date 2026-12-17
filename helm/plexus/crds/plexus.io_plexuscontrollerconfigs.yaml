@@ -54,6 +54,49 @@ spec:
                   ovnKubernetes holds configuration specific to the OVN-Kubernetes
                   backend. Required when backend is "ovn-kubernetes"; omit for other backends.
                 properties:
+                  externalIPAM:
+                    description: |-
+                      externalIPAM configures delegation of pod IP allocation to an external
+                      IPAM service for every CUDN Plexus creates. When omitted, the
+                      OVN-Kubernetes built-in per-node IPAM is used.
+
+                      This follows the OKEP-6831 external IPAM direction. It is currently a
+                      PoC-scoped field: the upstream API is still evolving.
+                    properties:
+                      caBundle:
+                        description: |-
+                          caBundle is a PEM-encoded CA certificate bundle used to verify the
+                          plugin's TLS certificate. It is base64-encoded in the API object.
+                        format: byte
+                        type: string
+                      name:
+                        description: |-
+                          name is a human-readable identifier for the external IPAM plugin
+                          instance. It is used in logs and status messages.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      timeoutSeconds:
+                        default: 5
+                        description: |-
+                          timeoutSeconds is the maximum time to wait for a response from the
+                          plugin. Defaults to 5 seconds.
+                        format: int32
+                        maximum: 60
+                        minimum: 1
+                        type: integer
+                      url:
+                        description: |-
+                          url is the base URL of the external IPAM plugin HTTP endpoint. It must
+                          be reachable from each cluster's node network namespace.
+                        maxLength: 2048
+                        minLength: 1
+                        pattern: ^https?://
+                        type: string
+                    required:
+                    - name
+                    - url
+                    type: object
                   frrConfigurationSelector:
                     description: |-
                       frrConfigurationSelector selects the base FRRConfiguration
