@@ -88,6 +88,7 @@ it never pushes or opens PRs on its own.
 ## Documentation
 
 - [CLI Reference](docs/cli.md) — full command reference for `plexus` / `kubectl plexus`
+- [External IPAM PoC](docs/external-ipam-poc.md) — stretched L2 CUDN with the OKEP-6831 external IPAM service
 
 ## Design
 

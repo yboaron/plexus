@@ -135,7 +135,7 @@ configure_node_sysctl() {
 }
 
 build_ovn_image() {
-  local image_name="localhost/ovn-daemonset-fedora:dev"
+  local image_name="${OVN_IMAGE_NAME:-localhost/ovn-daemonset-fedora:dev}"
   if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
     echo "OVN image ${image_name} already exists, skipping build (use --force-build to rebuild)"
     OVN_IMAGE="$image_name"
@@ -193,6 +193,15 @@ helm_install_ovnk() {
   local helm_chart="${OVN_KUBERNETES_PATH}/helm/ovn-kubernetes"
   local values_file="${helm_chart}/values-single-node-zone.yaml"
 
+  local external_ipam_args=()
+  if [ "${EXTERNAL_IPAM:-false}" = true ]; then
+    # Every cluster sharing the flat pool must present a distinct identity.
+    external_ipam_args=(
+      --set global.externalIPAM.enabled=true
+      --set global.externalIPAM.clusterName="${name}"
+    )
+  fi
+
   KUBECONFIG="$kubeconfig" helm upgrade --install ovn-kubernetes "$helm_chart" \
     -f "$values_file" \
     --set k8sAPIServer="${api_url}" \
@@ -213,7 +222,8 @@ helm_install_ovnk() {
     --set global.advertisedUDNIsolationMode=loose \
     --set-string global.v4JoinSubnet="${JOIN_SUBNET}" \
     --set-string global.v4TransitSubnet="${TRANSIT_SUBNET}" \
-    --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}"
+    --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}" \
+    ${external_ipam_args[@]+"${external_ipam_args[@]}"}
 }
 
 # Adapted from ovn-kubernetes/contrib/kind-common.sh: clone_frr().
@@ -433,15 +443,107 @@ EOF
 }
 
 build_plexus_image() {
-  local image_name="localhost/plexus-controller:dev"
+  local image_name="${PLEXUS_IMAGE_NAME:-localhost/plexus-controller:dev}"
   if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
     echo "Plexus image ${image_name} already exists, skipping build (use --force-build to rebuild)"
     PLEXUS_IMAGE="$image_name"
     return
   fi
-  echo "Building Plexus controller image..."
-  $OCI_BIN build -t "$image_name" "$PLEXUS_DIR"
+  # The PoC branch carries a development-only replace to the local
+  # OVN-Kubernetes worktree. That path is outside the Docker build context, so
+  # any build on this branch must use the host-built binary + Dockerfile.dev.
+  if [ "${EXTERNAL_IPAM:-false}" = true ] || \
+      grep -q '^replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller ' "$PLEXUS_DIR/go.mod"; then
+    echo "Building Plexus controller binary against the local OVN-K worktree..."
+    ( cd "$PLEXUS_DIR" && go build -o bin/plexus-controller ./cmd/controller/ )
+    echo "Building Plexus controller dev image..."
+    $OCI_BIN build -f "$PLEXUS_DIR/Dockerfile.dev" -t "$image_name" "$PLEXUS_DIR"
+  else
+    echo "Building Plexus controller image..."
+    $OCI_BIN build -t "$image_name" "$PLEXUS_DIR"
+  fi
   PLEXUS_IMAGE="$image_name"
+}
+
+build_ipam_image() {
+  local image_name="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local path="${ATLAS_IPAM_PATH:-${PLEXUS_DIR}/../atlas-ipam-dev}"
+
+  if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
+    echo "External IPAM image ${image_name} already exists, skipping build (use --force-build to rebuild)"
+    IPAM_IMAGE="$image_name"
+    return
+  fi
+  if [ ! -f "${path}/Dockerfile" ]; then
+    echo "error: external IPAM repository not found at ${path} (set ATLAS_IPAM_PATH)" >&2
+    exit 1
+  fi
+  echo "Building external IPAM image from ${path}..."
+  $OCI_BIN build -t "$image_name" "$path"
+  IPAM_IMAGE="$image_name"
+}
+
+# deploy_ipam_container starts the external IPAM server on the shared kind
+# Docker network. OVN-K's cluster-manager runs with hostNetwork and cannot use
+# cluster DNS, so the server is reached via its kind-network IP (same pattern as
+# plexus-frr). It runs with auth disabled for the PoC: the OVN-K client does not
+# send the dev header in v1.
+IPAM_IP=""
+deploy_ipam_container() {
+  local container="${IPAM_CONTAINER:-plexus-ipam}"
+  local image="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local data_dir="${IPAM_DATA_DIR:-/tmp/plexus-ipam-data}"
+  local port="${IPAM_PORT:-9500}"
+
+  cleanup_ipam_container
+  mkdir -p "$data_dir"
+  # The server image runs as nonroot; keep the PoC bind mount writable.
+  chmod 0777 "$data_dir" 2>/dev/null || true
+
+  echo "Starting external IPAM container ${container} on the kind network..."
+  $OCI_BIN run -d --name "$container" --network kind \
+    -p "127.0.0.1:${port}:9500" \
+    -v "${data_dir}:/data" \
+    "$image" -listen=:9500 -db=/data/ipam.db -auth=none >/dev/null
+
+  local ip=""
+  for _ in $(seq 1 30); do
+    ip=$($OCI_BIN inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$container" 2>/dev/null || true)
+    if [ -n "$ip" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "error: external IPAM container has no kind-network IP" >&2
+    $OCI_BIN logs "$container" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  IPAM_IP="$ip"
+  echo "External IPAM kind-network IP: ${IPAM_IP}"
+}
+
+wait_for_ipam() {
+  local url="http://127.0.0.1:${IPAM_PORT:-9500}/v1/status"
+  echo "Waiting for external IPAM at ${url}..."
+  for _ in $(seq 1 60); do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      echo "External IPAM is ready"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "error: external IPAM did not become ready at ${url}" >&2
+  $OCI_BIN logs "${IPAM_CONTAINER:-plexus-ipam}" 2>&1 | tail -20 || true
+  exit 1
+}
+
+cleanup_ipam_container() {
+  local container="${IPAM_CONTAINER:-plexus-ipam}"
+  if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
+    echo "Removing external IPAM container ${container}..."
+    $OCI_BIN rm -f "$container" >/dev/null 2>&1 || true
+  fi
 }
 
 deploy_plexus_controller() {
@@ -462,6 +564,13 @@ deploy_plexus_controller() {
     local vtep_json
     vtep_json=$(printf ',"%s"' "${vtep_cidrs[@]}")
     helm_args+=(--set-json "ovnKubernetes.vtepCIDRs=[${vtep_json:1}]")
+  fi
+  if [ -n "${EXTERNAL_IPAM_URL:-}" ]; then
+    helm_args+=(
+      --set "ovnKubernetes.externalIPAM.name=${EXTERNAL_IPAM_NAME:-atlas-ipam-dev}"
+      --set "ovnKubernetes.externalIPAM.url=${EXTERNAL_IPAM_URL}"
+      --set "ovnKubernetes.externalIPAM.timeoutSeconds=${EXTERNAL_IPAM_TIMEOUT:-5}"
+    )
   fi
 
   echo "Installing Plexus via Helm into ${cluster_name}..."

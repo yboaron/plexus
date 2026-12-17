@@ -1,0 +1,14 @@
+# Development image for the PoC.
+#
+# The main Dockerfile builds inside the image, which cannot resolve the
+# development-only `replace` to the local OVN-Kubernetes worktree (the path is
+# outside the build context). Build the controller on the host first:
+#
+#   go build -o bin/plexus-controller ./cmd/controller/
+#   docker build -f Dockerfile.dev -t localhost/plexus-controller:dev .
+#
+# The kind scripts do this automatically when --external-ipam is used.
+FROM gcr.io/distroless/static:nonroot
+COPY bin/plexus-controller /plexus-controller
+USER 65532:65532
+ENTRYPOINT ["/plexus-controller"]
