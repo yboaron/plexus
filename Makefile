@@ -164,7 +164,7 @@ kind-delete: ## Tear down all Plexus KIND clusters
 
 .PHONY: image-dev
 image-dev: ## Build a dev controller image using the local OVN-K replace
-	go build -o bin/plexus-controller ./cmd/controller/
+	CGO_ENABLED=0 go build -o bin/plexus-controller ./cmd/controller/
 	$(OCI_BIN) build -f Dockerfile.dev -t localhost/plexus-controller:dev .
 
 .PHONY: kind-external-ipam

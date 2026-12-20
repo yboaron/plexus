@@ -456,10 +456,13 @@ build_plexus_image() {
   # The PoC branch carries a development-only replace to the local
   # OVN-Kubernetes worktree. That path is outside the Docker build context, so
   # any build on this branch must use the host-built binary + Dockerfile.dev.
+  # CGO_ENABLED=0 is required: the dev image is distroless/static, and a
+  # host-built cgo binary (dynamic glibc interpreter) fails there with
+  # "exec /plexus-controller: no such file or directory".
   if [ "${EXTERNAL_IPAM:-false}" = true ] || \
       grep -q '^replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller ' "$PLEXUS_DIR/go.mod"; then
     echo "Building Plexus controller binary against the local OVN-K worktree..."
-    ( cd "$PLEXUS_DIR" && go build -o bin/plexus-controller ./cmd/controller/ )
+    ( cd "$PLEXUS_DIR" && CGO_ENABLED=0 go build -o bin/plexus-controller ./cmd/controller/ )
     echo "Building Plexus controller dev image..."
     $OCI_BIN build -f "$PLEXUS_DIR/Dockerfile.dev" -t "$image_name" "$PLEXUS_DIR"
   else
@@ -579,6 +582,12 @@ deploy_plexus_controller() {
 
   echo "Installing Plexus via Helm into ${cluster_name}..."
   KUBECONFIG="$kubeconfig" helm upgrade --install plexus "${PLEXUS_DIR}/helm/plexus" "${helm_args[@]}"
+
+  # The image tag is stable across runs (imagePullPolicy: Never + kind load),
+  # so a re-run that loaded new image content must force the deployment to
+  # pick it up; otherwise the previous pod keeps serving the old binary.
+  KUBECONFIG="$kubeconfig" kubectl -n plexus-system rollout restart \
+      deployment/plexus-controller 2>/dev/null || true
 
   echo "Waiting for Plexus controller..."
   if ! KUBECONFIG="$kubeconfig" kubectl rollout status \
