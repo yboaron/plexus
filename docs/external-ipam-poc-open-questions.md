@@ -1,0 +1,173 @@
+# External IPAM PoC — Open Questions and Design Comments
+
+**Status:** Living document · **Date:** 2026-12-21
+**Scope:** The stretched-L2-CUDN external IPAM demo (see
+[cockroachdb-vpc-poc-plan.md](cockroachdb-vpc-poc-plan.md) for the plan).
+Companion to [external-ipam-poc.md](external-ipam-poc.md) (runbook).
+
+Questions here are things we know we must answer before the OCP phase or
+before contributing upstream. Each carries context, a proposed direction,
+and where it should be resolved.
+
+---
+
+## Settled for the PoC (context for readers)
+
+- Stretched L2 CUDN across hub + one spoke; IPv4 first; one external IPAM
+  instance with a flat pool per network; pool keyed by network name,
+  registration per `(network, cluster)`.
+- Wire contract: the pinned OKEP-6831 OpenAPI; OVN-K is the client,
+  atlas-ipam-dev the server. Neither side modifies the contract.
+- URL lives per-CUDN (rendered by Plexus from `PlexusControllerConfig`);
+  cluster identity lives per cluster-manager (`--cluster-name`).
+- IPAM mode selection is platform-level: `externalIPAM` set in the
+  PlexusControllerConfig → all CUDNs use `ipam.mode: External`.
+
+## Open questions
+
+### 1. IPAM mode selection: global vs per-AND/subnet, and the validation gap
+
+**Q:** Who chooses the IPAM mode, at what granularity?
+**Context:** Today a single platform flag. A subnet stretched across
+clusters *requires* external IPAM (built-in per-cluster allocators would
+hand out duplicate addresses silently) — but nothing enforces it.
+**Direction:** Keep the platform flag; add a validation rule in Plexus:
+placement resolves to >1 cluster while `externalIPAM` is unset → reject
+or condition-error the AND. Defer per-AND/per-subnet choice until the
+OKEP's `ExternalIPAMBackend` CRD (backend *reference*, not URL/boolean).
+The long-term model in OKEP-6557 is external IPAM for all AND subnets.
+**Resolve in:** plexus API + OKEP-6557 follow-up.
+
+### 2. Production endpoint (URL) flow
+
+**Q:** How does Plexus learn the atlas URL in production?
+**Context:** PoC derives a container IP at deploy time. Production needs a
+stable, node-routable, host-resolvable DNS name (cluster-manager is
+hostNetwork; `*.svc.cluster.local` does not resolve) via Gateway API /
+LB / NodePort+VIP, reachable from every cluster sharing the pool.
+**Direction:** plexus-operator deploys atlas as a component and writes the
+URL into `PlexusControllerConfig` automatically; admin never types a URL.
+URL is effectively immutable per CUDN (OKEP non-goal) — so choose the DNS
+name once and load-balance behind it.
+**Resolve in:** plexus-operator design; OCP-phase installer.
+
+### 3. Wire `{network}` identifier
+
+**Q:** Which exact name goes on the wire?
+**Context:** The contract requires an RFC 1123 label; OVN-K's internal
+CUDN network name is `cluster_udn_<name>` (underscores). Our fix
+sanitizes deterministically (`cluster-udn-x`). Both clusters must derive
+the same value or pools split.
+**Direction:** Comment on PR #6832 to bless one canonical mapping in the
+OKEP so independent implementations agree.
+**Resolve in:** OKEP-6831 review comment.
+
+### 4. `--cluster-name` semantics
+
+**Q:** Feature-scoped flag or generic cluster identity?
+**Context:** Conceptually generic (any "call an external service as this
+cluster" feature needs it; the mTLS cert CN must match it). Currently
+documented as External-IPAM-specific; config location is already generic
+(`[ClusterManager]`).
+**Direction:** Keep placement generic, requirement feature-gated; reword
+the OKEP Configuration section ("cluster identity presented to external
+services; currently required by External IPAM"). Populate from the
+platform's identity source (fleet manager / OCP infrastructureName).
+**Resolve in:** OKEP-6831 review comment; plexus/ovnk deployment tooling.
+
+### 5. Restart reconcile (orphan release)
+
+**Q:** How are allocations of pods deleted while cluster-manager was down
+released?
+**Context:** Explicit `TODO(OKEP-6831)` in `network_cluster_controller.go`.
+The contract's list endpoint is cluster-scoped, so a reconcile can't touch
+other clusters' allocations; the hard part is building the live-workload
+set reliably (pod→NAD mapping that `pod.PodAllocator.Sync` owns).
+**Direction:** Wire `ReleaseOrphans` to that sync; a merely incomplete
+live set would release addresses from under running pods — must be exact.
+**Resolve in:** ovnk `poc/external-ipam` branch.
+
+### 6. IPAMClaim / `owner` semantics for External networks
+
+**Q:** Persistent IPs and cross-cluster live migration on stretched subnets?
+**Context:** `NewAllocator` currently *rejects* `lifecycle: Persistent`.
+Main flow uses `ipamclaim/<uid>` owners; the contract's `owner` is the
+claim reference `namespace/name` — the mapping rule needs writing down.
+Server already implements owner-references + co-hold.
+**Direction:** Send the claim reference as `owner` on allocate; relax the
+rejection; add e2e with KubeVirt migration as stretch goal.
+**Resolve in:** ovnk branch + OKEP-6831 clarification.
+
+### 7. mTLS on both sides
+
+**Q:** Security model before any real deployment.
+**Context:** PoC runs `-auth=none` (OVN-K client sends no header; contract
+requires cert-derived identity with 403 on `{cluster}` mismatch).
+`--external-ipam-cert-dir` is accepted but unused in v1; atlas has the
+`Authenticator` seam.
+**Direction:** P0 for OCP phase. cert-manager per cluster; atlas
+terminates TLS itself (no edge-only termination); cert rotation without
+restart on both sides. Fully kind-testable.
+**Resolve in:** both repos; OKEP already specifies the model.
+
+### 8. atlas HA and storage
+
+**Q:** Production topology for the IPAM service itself.
+**Context:** PoC: single replica + SQLite. KEP target: 2+ stateless
+replicas, dedicated etcd quorum, leader election, quorum-write before 201.
+**Direction:** etcd-backed store behind the existing `Store` interface;
+etcd in-cluster or standalone; DR = etcd snapshots.
+**Resolve in:** atlas-ipam-dev repo.
+
+### 9. Orphan reclamation for decommissioned clusters
+
+**Q:** What cleans allocations of a cluster that never comes back?
+**Context:** OKEP leaves it TBD (background sweep after grace vs admin
+force-wipe). Restart reconcile only covers clusters that return.
+**Direction:** Admin force-release API first (deterministic), background
+sweeper later if needed.
+**Resolve in:** atlas-ipam-dev + OKEP comment.
+
+### 10. Registration / pool operations API
+
+**Q:** How does an operator see which clusters registered a pool?
+**Context:** No such read exists; `/v1/status` shows only per-pool
+aggregates. Debugging multi-cluster registration today requires per-cluster
+list calls.
+**Direction:** Add an admin-scope listing (may need a separate
+authorization class vs workload APIs).
+**Resolve in:** atlas-ipam-dev; possibly OKEP comment.
+
+### 11. IPAM health visibility
+
+**Q:** How does a user see that allocation is broken?
+**Context:** A failed plugin surfaces only as pods stuck in
+ContainerCreating (cost us real debugging time). CUDN conditions cover
+NAD/EVPN/RA but not IPAM.
+**Direction:** `IPAMReady`-style CUDN condition + pod events + Prometheus
+metrics on both sides.
+**Resolve in:** ovnk branch + atlas.
+
+### 12. OCP deployment model
+
+**Q:** How does the whole stack install on real clusters?
+**Context:** CNO manages OVN-K on OCP; EVPN/RA/External IPAM availability
+via CNO is unverified. Plexus needs an operator/OLM installer; atlas may
+run as a component managed by plexus-operator.
+**Direction:** Investigate CNO vs custom OVN-K build early (biggest
+deployment risk); plexus-operator owns CRDs+controller+atlas component.
+**Resolve in:** OCP-phase planning (clusters expected ~6-10 weeks out).
+
+### 13. IPv6 / dual-stack pools
+
+**Q:** Stretched dual-stack subnet support.
+**Context:** PoC is IPv4-only; the atlas data model is dual-stack-ready;
+OVN-K side needs IPv6 EVPN validation (Type-2 routes, ND suppression).
+**Resolve in:** ovnk branch + atlas tests.
+
+### 14. Deferred demo scope (not forgotten)
+
+- L3 CUDNs within one AND (inter-subnet route leaking) — needs the OVN-K
+  wildcard route-target export fix (`*:N` is import-only in FRR) and the
+  OKEP-6557 RA/FRRConfiguration reconciliation.
+- Three-cluster scaling; IPv6 workloads; CockroachDB failure matrix.
