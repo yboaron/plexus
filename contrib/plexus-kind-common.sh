@@ -648,9 +648,18 @@ cleanup_external_frr() {
 
 delete_docker_network() {
   local name=$1
-  if $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
-    echo "Removing Docker network ${name}..."
-    $OCI_BIN network rm "$name" 2>/dev/null || true
+  if ! $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
+    return
+  fi
+  echo "Removing Docker network ${name}..."
+  # A network with active endpoints cannot be removed; disconnect whatever
+  # is still attached (leftover containers from a failed run) first.
+  local ep
+  for ep in $($OCI_BIN network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$name" 2>/dev/null); do
+    $OCI_BIN network disconnect "$name" "$ep" 2>/dev/null || true
+  done
+  if ! $OCI_BIN network rm "$name" 2>/dev/null; then
+    echo "Warning: could not remove Docker network ${name}; remove it manually: ${OCI_BIN} network rm ${name}" >&2
   fi
 }
 

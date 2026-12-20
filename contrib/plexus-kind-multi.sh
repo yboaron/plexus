@@ -232,14 +232,17 @@ setup_inter_cluster_routing() {
 
 if [ "$DELETE" = true ]; then
   echo "=== Deleting all Plexus clusters ==="
+  # Remove the external containers FIRST: plexus-frr is attached to every
+  # per-cluster Docker network, and a network with active endpoints cannot
+  # be removed (the rm would fail silently and leave the network behind).
+  cleanup_external_frr
+  cleanup_ipam_container
+  rm -rf "${IPAM_DATA_DIR}"
   for name in $(all_cluster_names); do
     kind delete cluster --name "$name" 2>/dev/null || true
     rm -f "${HOME}/${name}.conf"
     delete_docker_network "$name"
   done
-  cleanup_external_frr
-  cleanup_ipam_container
-  rm -rf "${IPAM_DATA_DIR}"
   echo "Done."
   exit 0
 fi
