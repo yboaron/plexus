@@ -98,7 +98,9 @@ tool (
 	sigs.k8s.io/controller-tools/cmd/controller-gen
 )
 
-// Local PoC: use the OVN-Kubernetes worktree that adds OKEP-6831 External IPAM
-// types. This replace is development-only; the Docker image build needs both
-// repositories in its build context (or a vendor step) to use it.
-replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => /home/yboaron/prj/ovn-kubernetes-ext-ipam/go-controller
+// OKEP-6831 PoC: use the ovn-kubernetes fork branch (poc/external-ipam) that
+// adds External IPAM support for primary Layer2 CUDNs. Drop this replace once
+// the feature lands in an upstream release. To hack on a local OVN-K checkout
+// instead, override it with:
+//   go mod edit -replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller=../ovn-kubernetes-ext-ipam/go-controller
+replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => github.com/yboaron/ovn-kubernetes/go-controller v0.0.0-20261220102020-1b822bf03fb7
