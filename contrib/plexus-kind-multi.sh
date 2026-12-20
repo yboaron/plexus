@@ -387,6 +387,19 @@ echo "=== Phase 3: External FRR route reflector ==="
 # network so it can peer with all cluster nodes across their L2 domains.
 deploy_external_frr "$HUB_KUBECONFIG"
 
+# The hub needs the same treatment as the spokes: an FRR endpoint on the
+# hub's Docker network and the hub nodes configured as BGP neighbors.
+# demo.sh does both when the container is freshly created; when an existing
+# plexus-frr is reused it does neither, which left the hub unable to peer
+# (its RouteAdvertisements can never be accepted without BGP) and made the
+# frr_ip lookup in configure_frr_k8s_peering fail on a missing endpoint.
+connect_frr_to_network "$HUB_NETWORK"
+hub_ips=()
+while IFS= read -r ip; do
+  hub_ips+=("$ip")
+done < <(get_node_ips "$HUB_NAME" "$HUB_NETWORK")
+add_frr_neighbors "${hub_ips[@]}"
+
 for ((i = 1; i <= SPOKE_COUNT; i++)); do
   spoke_net=$(spoke_name "$i")
   connect_frr_to_network "$spoke_net"

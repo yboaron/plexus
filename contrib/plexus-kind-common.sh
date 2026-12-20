@@ -412,13 +412,17 @@ PROBE
 
   # Resolve FRR's IP on this cluster's Docker network so frr-k8s nodes peer
   # with the correct address (each cluster reaches FRR via its own subnet).
+  # docker inspect exits 1 with a template error when the container has no
+  # endpoint on that network; `|| true` keeps the kind-bridge fallback
+  # reachable — without it, set -e aborts the script silently (the error
+  # goes to the suppressed stderr) before the fallback can run.
   local frr_ip
   frr_ip=$($OCI_BIN inspect plexus-frr \
-    --format "{{(index .NetworkSettings.Networks \"${frr_network}\").IPAddress}}" 2>/dev/null)
+    --format "{{(index .NetworkSettings.Networks \"${frr_network}\").IPAddress}}" 2>/dev/null || true)
   if [ -z "$frr_ip" ]; then
     echo "Warning: could not get FRR IP on network '${frr_network}'; falling back to kind bridge"
     frr_ip=$($OCI_BIN inspect plexus-frr \
-      --format "{{(index .NetworkSettings.Networks \"kind\").IPAddress}}" 2>/dev/null)
+      --format "{{(index .NetworkSettings.Networks \"kind\").IPAddress}}" 2>/dev/null || true)
   fi
 
   echo "Applying FRR-K8s peering config (FRR neighbor: ${frr_ip})..."
