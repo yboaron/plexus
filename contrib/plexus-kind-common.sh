@@ -224,6 +224,14 @@ helm_install_ovnk() {
     --set-string global.v4TransitSubnet="${TRANSIT_SUBNET}" \
     --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}" \
     ${external_ipam_args[@]+"${external_ipam_args[@]}"}
+
+  # The image tag is stable across runs (kind load), so a re-run that loaded
+  # new image content must force the control-plane pods to pick it up; the
+  # cluster-manager in that deployment is the only component that talks to
+  # the external IPAM plugin. wait_for_ovnk, called right after this, waits
+  # for the restart to complete.
+  KUBECONFIG="$kubeconfig" kubectl -n ovn-kubernetes rollout restart \
+      deployment/ovnkube-control-plane 2>/dev/null || true
 }
 
 # Adapted from ovn-kubernetes/contrib/kind-common.sh: clone_frr().
