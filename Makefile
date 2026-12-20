@@ -150,13 +150,21 @@ EXTERNAL_IPAM_AND ?= cockroach-vpc
 EXTERNAL_IPAM_SUBNET ?= db
 EXTERNAL_IPAM_CIDR ?= 10.50.0.0/16
 
+# Total kind clusters (hub + spokes). 2 is the default dev environment;
+# set CLUSTERS=3 for the CockroachDB one-node-per-cluster demo.
+CLUSTERS ?= 2
+# Worker nodes per cluster. WORKERS=0 gives single-node clusters, which
+# keeps the 3-cluster environment lighter on RAM than the 2-cluster one.
+WORKERS ?= 1
+
 .PHONY: kind
 kind: ## Create a single-cluster Plexus dev environment with EVPN
 	OCI_BIN=$(OCI_BIN) OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-kind.sh
 
 .PHONY: kind-multi
-kind-multi: ## Create a multi-cluster (hub + 1 spoke) Plexus dev environment
-	OCI_BIN=$(OCI_BIN) OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-kind-multi.sh --spokes 1
+kind-multi: ## Create a multi-cluster (hub + CLUSTERS-1 spokes) dev environment
+	OCI_BIN=$(OCI_BIN) OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS)
 
 .PHONY: kind-delete
 kind-delete: ## Tear down all Plexus KIND clusters
@@ -168,19 +176,19 @@ image-dev: ## Build a dev controller image using the local OVN-K replace
 	$(OCI_BIN) build -f Dockerfile.dev -t localhost/plexus-controller:dev .
 
 .PHONY: kind-external-ipam
-kind-external-ipam: ## Create hub+spoke kind clusters with external IPAM and a stretched L2 AND
+kind-external-ipam: ## Create a CLUSTERS-node kind env with external IPAM and a stretched L2 AND
 	OCI_BIN=$(OCI_BIN) \
 	OVN_KUBERNETES_PATH=$(EXTERNAL_IPAM_OVN_KUBERNETES_PATH) \
 	ATLAS_IPAM_PATH=$(ATLAS_IPAM_PATH) \
 	OVN_IMAGE_NAME=localhost/ovn-daemonset-fedora:ext-ipam \
 	PLEXUS_IMAGE_NAME=localhost/plexus-controller:ext-ipam \
 	IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
-	contrib/plexus-kind-multi.sh --spokes 1 --external-ipam \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS) --external-ipam \
 	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
 
 .PHONY: kind-external-ipam-delete
-kind-external-ipam-delete: ## Tear down the external IPAM kind environment
-	OCI_BIN=$(OCI_BIN) contrib/plexus-kind-multi.sh --spokes 1 --delete
+kind-external-ipam-delete: ## Tear down the external IPAM kind environment (any cluster count)
+	OCI_BIN=$(OCI_BIN) contrib/plexus-kind-multi.sh --delete
 
 ##@ Observability
 

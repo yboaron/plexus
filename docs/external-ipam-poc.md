@@ -31,21 +31,40 @@ make kind-external-ipam \
 make kind-external-ipam
 ```
 
+The environment is parameterized:
+
+```bash
+make kind-external-ipam CLUSTERS=3 WORKERS=0
+```
+
+- `CLUSTERS` (default `2`): total kind clusters — hub + (CLUSTERS-1) spokes.
+  Set `CLUSTERS=3` for the CockroachDB one-node-per-cluster demo.
+- `WORKERS` (default `1`): worker nodes per cluster. `WORKERS=0` gives
+  single-node clusters — the 3-cluster environment then uses *less* RAM than
+  the default 2-cluster one (~0.6-1.1 GB per kind node).
+
 The target:
 
 1. Builds the OVN-K image from the external-IPAM worktree.
 2. Builds the IPAM server image and the Plexus controller dev image.
-3. Creates a hub + one spoke kind cluster with EVPN and FRR.
+3. Creates the kind clusters with EVPN and FRR.
 4. Runs the IPAM server as a container on the `kind` Docker network, reachable
    from the nodes (cluster-manager runs with `hostNetwork`).
 5. Installs OVN-K with `global.externalIPAM.enabled=true` and a unique
    `clusterName` per cluster.
 6. Installs Plexus with `ovnKubernetes.externalIPAM.url` pointing at the server.
 7. Creates the AND `cockroach-vpc` with one Private L2 subnet
-   (`db`, `10.50.0.0/16`) and no `clusterSelector`, so it is rendered on both
-   clusters.
-8. Verifies that both CUDNs have `ipam.mode=External` and that one test pod per
+   (`db`, `10.50.0.0/16`) and no `clusterSelector`, so it is rendered on every
+   cluster.
+8. Verifies that every CUDN has `ipam.mode=External` and that one test pod per
    cluster gets a distinct address.
+
+Teardown removes every cluster the script created regardless of the
+`CLUSTERS` value used at creation time:
+
+```bash
+make kind-external-ipam-delete
+```
 
 At the end it prints the IPAM URL, the AND name, and the verification command.
 

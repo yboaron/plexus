@@ -238,7 +238,14 @@ if [ "$DELETE" = true ]; then
   cleanup_external_frr
   cleanup_ipam_container
   rm -rf "${IPAM_DATA_DIR}"
-  for name in $(all_cluster_names); do
+  # Discover every cluster this script may have created (the hub plus any
+  # spoke matching the prefix) so teardown is complete regardless of the
+  # --spokes value used when the environment was created.
+  delete_names=("$HUB_NAME")
+  for existing in $(kind get clusters 2>/dev/null | grep -E "^${SPOKE_PREFIX}-[0-9]+$" || true); do
+    delete_names+=("$existing")
+  done
+  for name in "${delete_names[@]}"; do
     kind delete cluster --name "$name" 2>/dev/null || true
     rm -f "${HOME}/${name}.conf"
     delete_docker_network "$name"
