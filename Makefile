@@ -190,6 +190,10 @@ kind-external-ipam: ## Create a CLUSTERS-node kind env with external IPAM and a 
 kind-external-ipam-delete: ## Tear down the external IPAM kind environment (any cluster count)
 	OCI_BIN=$(OCI_BIN) contrib/plexus-kind-multi.sh --delete
 
+.PHONY: kind-cockroachdb
+kind-cockroachdb: ## Deploy and verify CockroachDB on the stretched subnet (one node per cluster)
+	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1))
+
 ##@ Observability
 
 LOKI_URL ?= http://loki.monitoring.svc.cluster.local:3100

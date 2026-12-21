@@ -68,6 +68,31 @@ make kind-external-ipam-delete
 
 At the end it prints the IPAM URL, the AND name, and the verification command.
 
+## CockroachDB on the stretched subnet
+
+After the environment is up (`make kind-external-ipam CLUSTERS=3 WORKERS=0`
+gives one node per cluster):
+
+```bash
+make kind-cockroachdb
+```
+
+Deploys one CockroachDB node per cluster (3 nodes, RF=3) and verifies the
+demo story end to end:
+
+- a 3-node database cluster forms over the stretched subnet (pods discover
+  each other via a join-list ConfigMap built from their external-IPAM
+  addresses, then `cockroach init` bootstraps it);
+- a row written through the hub is readable from both spokes (cross-cluster
+  replication over the EVPN-stretched L2);
+- killing one cluster's node keeps the database writable through the outage
+  (Raft quorum 2/3), the node rejoins automatically, and the data-integrity
+  checks prove zero loss.
+
+Also usable directly: `contrib/cockroachdb.sh [deploy|verify|fail-test|clean|all]`.
+
+## PoC limitations
+
 ## Verification only
 
 ```bash
