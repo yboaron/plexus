@@ -165,9 +165,35 @@ deployment risk); plexus-operator owns CRDs+controller+atlas component.
 OVN-K side needs IPv6 EVPN validation (Type-2 routes, ND suppression).
 **Resolve in:** ovnk branch + atlas tests.
 
-### 14. Deferred demo scope (not forgotten)
+### 14. Cross-cluster DNS on OCP
+
+**Q:** How is the clusterset zone served on real OCP clusters?
+**Context:** kind/vanilla clusters: the script patches the coredns
+ConfigMap directly (works, auto-reloaded). OCP's DNS is operator-managed
+and manual ConfigMap edits are reverted. Verified from Submariner
+Lighthouse's ServiceDiscovery controller (submariner-operator), OCP has
+two operator-sanctioned mechanisms:
+1. `coredns-custom` ConfigMap in `openshift-dns` — keys named
+   `<name>.server` containing arbitrary CoreDNS server blocks are merged
+   into the live Corefile; can hold hosts records directly.
+2. `dns.operator.openshift.io` DNS CR (`default`) `spec.servers` with
+   `forwardPlugin.upstreams` — declarative forwarding of a zone to a
+   resolver we run (Lighthouse's default OCP path; it deploys
+   lighthouse-coredns and forwards `clusterset.local` to it).
+**Direction:** our record set is small and mostly static → mechanism 1
+(`plexus.server` key with the same hosts block), no extra resolver
+component needed. `register_dns`/`unregister_dns` in
+`contrib/cockroachdb.sh` are the seam. Longer term, a plexus-side
+controller registering stretched-subnet workloads (the "Lighthouse for
+stretched CUDNs" role) is a product opportunity; upstream OKEP-6641
+(CoreDNS plugin for UDNs) is the intra-cluster complement.
+**Resolve in:** plexus OCP-phase installer; possible upstream comment on
+OKEP-6641 (PR #6642).
+
+### 15. Deferred demo scope (not forgotten)
 
 - L3 CUDNs within one AND (inter-subnet route leaking) — needs the OVN-K
   wildcard route-target export fix (`*:N` is import-only in FRR) and the
   OKEP-6557 RA/FRRConfiguration reconciliation.
-- Three-cluster scaling; IPv6 workloads; CockroachDB failure matrix.
+- IPv6 workloads; CockroachDB UI-oriented demo tests; continuous-write
+  client workload with multi-host failover.

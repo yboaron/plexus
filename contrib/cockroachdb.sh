@@ -3,10 +3,13 @@
 #
 # Deploy and verify a CockroachDB cluster on the Plexus stretched L2 subnet.
 #
-# One CockroachDB node per kind cluster, one logical database cluster over
-# the stretched subnet: pods discover each other via a join-list ConfigMap
-# populated from their external-IPAM addresses, replicate across clusters,
-# and survive the loss of any single node (Raft quorum with 3 nodes).
+# Follows the standard multi-cluster CockroachDB deployment shape (per-cluster
+# StatefulSet + headless Service, DNS-based peer discovery, static --join
+# list). Cross-cluster DNS names use the MCS convention
+# (<pod>.<svc>.<ns>.svc.clusterset.local) and are served by patching each
+# cluster's CoreDNS with a clusterset.local zone that maps the stable names to
+# the pods' stretched-subnet (external-IPAM) addresses — a manual stand-in for
+# a multi-cluster service-discovery controller.
 #
 # Usage:
 #   contrib/cockroachdb.sh [OPTIONS] [COMMAND]
@@ -20,13 +23,18 @@
 #   --image IMAGE        CockroachDB image (default: cockroachdb/cockroach:v25.1.0)
 #
 # Commands:
-#   deploy    Apply manifests, bootstrap the join list, wait for the cluster
-#   verify    Node status + cross-cluster SQL read/write
-#   fail-test Kill one cluster's node, prove quorum survives, prove rejoin
-#   clean     Delete the StatefulSets, PVCs, and join ConfigMaps on all clusters
+#   deploy    Apply manifests, register DNS, bootstrap, wait for the cluster
+#   verify    DNS checks + node status + cross-cluster SQL read/write
+#   fail-test Kill one cluster's node, re-register DNS, prove quorum + rejoin
+#   clean     Delete resources on all clusters and undo the CoreDNS patch
 #   all       deploy + verify + fail-test (default)
 #
-# Kubeconfigs are expected at "${HOME}/<cluster>.conf", matching the kind scripts.
+# OCP note: the DNS registration backend patches the CoreDNS ConfigMap, which
+# works on kind and vanilla clusters (CoreDNS reloads automatically). On OCP
+# the cluster DNS is operator-managed and manual edits are reverted, so the
+# register_dns/unregister_dns functions are the seam to swap for an
+# OCP-compatible backend (external DNS, a dedicated CoreDNS instance, or a
+# future plexus DNS controller). Everything else is distribution-agnostic.
 
 set -euo pipefail
 
@@ -48,7 +56,7 @@ Usage: contrib/cockroachdb.sh [OPTIONS] [COMMAND]
   --namespace NS     Stretched subnet namespace (default: cockroach-vpc-db)
   --cidr CIDR        Stretched subnet CIDR (default: 10.50.0.0/16)
   --image IMAGE      CockroachDB image
-  COMMAND            deploy | verify | fail-test | all (default: all)
+  COMMAND            deploy | verify | fail-test | clean | all (default: all)
 EOF
 }
 
@@ -89,21 +97,56 @@ hub_kc="$(kubeconfig_for "$HUB_NAME")"
 PREFIX="$(echo "$AND_CIDR" | awk -F. '{print $1"."$2"."}')"
 cidr_regex="${PREFIX//./\\.}[0-9]+\\.[0-9]+"
 
-# Match the subnet's first two IPv4 octets inside the OVN pod-networks
-# annotation; the annotation also carries the cluster default-network address.
-pod_udn_ip() {
-  local kc=$1 pod=$2
+# Stable names, following the MCS headless-service convention:
+#   <pod>.<svc>.<namespace>.svc.clusterset.local
+svc_name() { echo "cockroachdb-$1"; }
+pod_name() { echo "cockroachdb-$1-0"; }
+cs_name()  { echo "$(pod_name "$1").$(svc_name "$1").${NAMESPACE}.svc.clusterset.local"; }
+
+join_list() {
+  local list="" c
+  for c in "${clusters[@]}"; do
+    list+="$(cs_name "$c"),"
+  done
+  echo "${list%,}"
+}
+
+# pod_ips[cluster] — the stretched-subnet address of each cluster's node,
+# read from the OVN pod-networks annotation (status.podIP is the
+# infrastructure address and is not routable across clusters).
+declare -A pod_ips=()
+
+pod_ip() {
+  # Print the pod's stretched-subnet IP, waiting until it exists.
+  local kc pod
+  kc="$(kubeconfig_for "$1")"
+  pod="$(pod_name "$1")"
   local annotation ip
-  annotation="$(KUBECONFIG="$kc" kubectl -n "$NAMESPACE" get pod "$pod" \
-    -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/pod-networks}')"
-  ip="$(echo "$annotation" | grep -oE "$cidr_regex" | head -1 || true)"
-  echo "$ip"
+  for _ in $(seq 1 90); do
+    annotation="$(KUBECONFIG="$kc" kubectl -n "$NAMESPACE" get pod "$pod" \
+      -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/pod-networks}' 2>/dev/null || true)"
+    ip="$(echo "$annotation" | grep -oE "$cidr_regex" | head -1 || true)"
+    [ -n "$ip" ] && { echo "$ip"; return 0; }
+    sleep 2
+  done
+  echo "error: no ${AND_CIDR} address found for ${pod} on $1" >&2
+  return 1
+}
+
+collect_ips() {
+  local c
+  for c in "${clusters[@]}"; do
+    pod_ips["$c"]="$(pod_ip "$c")"
+    echo "  $c: ${pod_ips[$c]}"
+  done
 }
 
 crdb() {
-  # Run cockroach sql/node commands inside a pod: crdb <cluster> <args...>
-  local kc; kc="$(kubeconfig_for "$1")"; shift
-  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" exec cockroachdb-0 -- \
+  # Run cockroach commands inside a cluster's pod: crdb <cluster> <args...>
+  local cluster=$1
+  local kc; kc="$(kubeconfig_for "$cluster")"
+  shift
+  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" exec "$(pod_name "$cluster")" -- \
     /cockroach/cockroach "$@" --insecure
 }
 
@@ -113,23 +156,119 @@ count_live_nodes() {
   crdb "$HUB_NAME" node status 2>/dev/null | awk 'NR>1 && $NF=="true"' | grep -c . || true
 }
 
+# ── DNS registration backend (the OCP seam) ─────────────────────────────────
+
+ZONE_BEGIN="# plexus-clusterset-begin"
+ZONE_END="# plexus-clusterset-end"
+
+write_zone_block() {
+  # $1 = output file. Requires pod_ips to be populated.
+  local out=$1 c
+  {
+    echo "$ZONE_BEGIN"
+    echo "clusterset.local:53 {"
+    echo "    hosts {"
+    for c in "${clusters[@]}"; do
+      echo "        ${pod_ips[$c]} $(cs_name "$c")"
+    done
+    echo "    }"
+    echo "}"
+    echo "$ZONE_END"
+  } > "$out"
+}
+
+update_coredns() {
+  # update_coredns <kubeconfig> <zone-block-file|empty-for-removal>
+  # Rewrite the marked clusterset section of the CoreDNS Corefile. Other
+  # ConfigMap data keys are preserved; CoreDNS reloads automatically.
+  local kc=$1 blockfile=$2
+  local tmpdir; tmpdir="$(mktemp -d)"
+  KUBECONFIG="$kc" kubectl -n kube-system get configmap coredns -o json > "$tmpdir/cm.json"
+  python3 - "$tmpdir/cm.json" "$blockfile" > "$tmpdir/cm-new.json" <<'PYEOF'
+import json, sys
+
+cm = json.load(open(sys.argv[1]))
+core = cm["data"]["Corefile"]
+begin, end = "# plexus-clusterset-begin", "# plexus-clusterset-end"
+
+# Remove any existing marked section.
+if begin in core:
+    pre = core.split(begin)[0]
+    post = core.split(end, 1)[1] if end in core else ""
+    core = pre.rstrip("\n") + ("\n" if post.strip() else "") + post.lstrip("\n")
+    core = core.rstrip("\n") + "\n"
+
+# Append the new section (no-op when removing).
+try:
+    block = open(sys.argv[2]).read().strip() if sys.argv[2] else ""
+except FileNotFoundError:
+    block = ""
+if block:
+    core = core.rstrip("\n") + "\n\n" + block + "\n"
+
+cm["data"]["Corefile"] = core
+cm["metadata"].pop("managedFields", None)
+json.dump(cm, sys.stdout)
+PYEOF
+  KUBECONFIG="$kc" kubectl replace -f "$tmpdir/cm-new.json" >/dev/null
+  rm -rf "$tmpdir"
+}
+
+register_dns() {
+  echo "--- registering clusterset DNS records (all clusters) ---"
+  collect_ips
+  local block; block="$(mktemp)"
+  write_zone_block "$block"
+  local c
+  for c in "${clusters[@]}"; do
+    update_coredns "$(kubeconfig_for "$c")" "$block"
+  done
+  rm -f "$block"
+}
+
+unregister_dns() {
+  echo "--- removing clusterset DNS records (all clusters) ---"
+  local c
+  for c in "${clusters[@]}"; do
+    update_coredns "$(kubeconfig_for "$c")" ""
+  done
+}
+
+# ── Manifests ────────────────────────────────────────────────────────────────
+
 manifest() {
+  # One StatefulSet + its governing headless Service per cluster. The --join
+  # list is static DNS names, so the manifest never needs rewriting after a
+  # pod restart; only the DNS records are updated.
+  local cluster=$1
+  local svc; svc="$(svc_name "$cluster")"
+  local pod; pod="$(pod_name "$cluster")"
+  local joins; joins="$(join_list)"
   cat <<EOF
 apiVersion: v1
-kind: ConfigMap
+kind: Service
 metadata:
-  name: cockroachdb-join
+  name: ${svc}
   namespace: ${NAMESPACE}
-data:
-  join: ""
+  labels:
+    app: cockroachdb
+spec:
+  clusterIP: None
+  selector:
+    app: cockroachdb
+  ports:
+    - name: grpc
+      port: 26257
+    - name: http
+      port: 8080
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: cockroachdb
+  name: ${svc}
   namespace: ${NAMESPACE}
 spec:
-  serviceName: cockroachdb
+  serviceName: ${svc}
   replicas: 1
   selector:
     matchLabels:
@@ -146,26 +285,34 @@ spec:
           args:
             - |
               set -euo pipefail
-              join=/join/join
-              echo "[wrapper] waiting for join list..."
-              until [ -s "\$join" ]; do sleep 2; done
-              echo "[wrapper] join list: \$(cat \$join)"
-              ip=""
-              for cand in "\${POD_IP}" \$(hostname -I 2>/dev/null || true); do
-                case "\$cand" in ${PREFIX}*) ip="\$cand"; break ;; esac
+              my_name="\${POD_NAME}.\${SVC_NAME}.\${NAMESPACE}.svc.clusterset.local"
+              echo "[wrapper] waiting for DNS: \${my_name}"
+              # Wait until MY name resolves to an address I actually own.
+              # Handles both first bootstrap (records created after the pod)
+              # and restarts (records re-registered after the pod gets a new
+              # external-IPAM address).
+              until rec=\$(getent hosts "\${my_name}" | awk '{print \$1; exit}') && [ -n "\$rec" ] && hostname -I | grep -qw "\$rec"; do
+                sleep 2
               done
-              [ -n "\$ip" ] || ip="\${POD_IP}"
-              echo "[wrapper] advertise addr: \${ip}:26257"
+              echo "[wrapper] \${my_name} -> \${rec}; starting cockroachdb"
               exec /cockroach/cockroach start --insecure \\
-                --advertise-addr=\${ip}:26257 \\
+                --advertise-addr="\${my_name}" \\
                 --http-addr=0.0.0.0:8080 \\
-                --join=\$(cat "\$join") \\
+                --join="\${JOIN_LIST}" \\
                 --cache=128MiB --max-sql-memory=128MiB
           env:
-            - name: POD_IP
+            - name: POD_NAME
               valueFrom:
                 fieldRef:
-                  fieldPath: status.podIP
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SVC_NAME
+              value: ${svc}
+            - name: JOIN_LIST
+              value: ${joins}
           ports:
             - containerPort: 26257
               name: grpc
@@ -182,19 +329,13 @@ spec:
             requests:
               memory: 256Mi
             limits:
-              # The limit must hold the server (capped at 128MiB cache +
-              # 128MiB SQL memory) AND the exec'd 'cockroach sql' clients
-              # the tests run inside the pod — 512Mi OOM-killed the server.
+              # Must hold the server (capped at 128MiB cache + 128MiB SQL
+              # memory) AND the exec'd 'cockroach sql' clients the tests run
+              # inside the pod — 512Mi OOM-killed the server.
               memory: 1Gi
           volumeMounts:
-            - name: join
-              mountPath: /join
             - name: data
               mountPath: /cockroach/cockroach-data
-      volumes:
-        - name: join
-          configMap:
-            name: cockroachdb-join
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -206,72 +347,42 @@ spec:
 EOF
 }
 
+# ── Commands ─────────────────────────────────────────────────────────────────
+
 deploy() {
   echo "=== Deploying CockroachDB (${#clusters[@]} nodes, one per cluster) ==="
 
   for cluster in "${clusters[@]}"; do
     local kc; kc="$(kubeconfig_for "$cluster")"
     echo "--- applying manifests on ${cluster} ---"
-    manifest | KUBECONFIG="$kc" kubectl apply -f -
+    manifest "$cluster" | KUBECONFIG="$kc" kubectl apply -f -
   done
 
   echo "--- waiting for pods to be Running ---"
   for cluster in "${clusters[@]}"; do
     local kc; kc="$(kubeconfig_for "$cluster")"
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" wait \
-      --for=jsonpath='{.status.phase}'=Running pod/cockroachdb-0 --timeout=3m
+      --for=jsonpath='{.status.phase}'=Running "pod/$(pod_name "$cluster")" --timeout=3m
   done
 
-  echo "--- collecting stretched-subnet addresses ---"
-  declare -A pod_ips=()
-  for cluster in "${clusters[@]}"; do
-    local kc ip pod_ip
-    kc="$(kubeconfig_for "$cluster")"
-    ip=""
-    for _ in $(seq 1 60); do
-      ip="$(pod_udn_ip "$kc" cockroachdb-0)"
-      [ -n "$ip" ] && break
-      sleep 2
-    done
-    if [ -z "$ip" ]; then
-      echo "error: no ${AND_CIDR} address found for cockroachdb-0 on ${cluster}" >&2
-      exit 1
-    fi
-    pod_ips["$cluster"]="$ip"
-    pod_ip="$(KUBECONFIG="$kc" kubectl -n "$NAMESPACE" get pod cockroachdb-0 \
-      -o jsonpath='{.status.podIP}')"
-    echo "  ${cluster}: ${ip}/16 (status.podIP=${pod_ip})"
-  done
+  register_dns
+  wait_dns_convergence
 
-  local join_list=""
-  for cluster in "${clusters[@]}"; do
-    join_list+="${pod_ips[$cluster]}:26257,"
-  done
-  join_list="${join_list%,}"
-  echo "join list: ${join_list}"
-
-  for cluster in "${clusters[@]}"; do
-    local kc; kc="$(kubeconfig_for "$cluster")"
-    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" create configmap cockroachdb-join \
-      --from-literal=join="$join_list" --dry-run=client -o yaml | \
-      KUBECONFIG="$kc" kubectl apply -f - >/dev/null
-  done
-
-  echo "--- waiting for pods to become Ready (join list propagates) ---"
+  echo "--- waiting for pods to become Ready (DNS propagates via CoreDNS reload) ---"
   for cluster in "${clusters[@]}"; do
     local kc; kc="$(kubeconfig_for "$cluster")"
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" wait \
-      --for=condition=Ready pod/cockroachdb-0 --timeout=5m
+      --for=condition=Ready "pod/$(pod_name "$cluster")" --timeout=5m
   done
 
   echo "--- initializing the cluster (cockroach init) ---"
   # Nodes started with --join wait for 'cockroach init' before they serve
-  # SQL; nothing becomes live until one node initializes the cluster.
-  # Idempotent: on a re-run against an initialized cluster this reports
+  # SQL. Idempotent: on a re-run against an initialized cluster this reports
   # "cluster has already been initialized", which is success for us.
   local initialized=false init_out
   for _ in $(seq 1 30); do
-    if init_out="$(crdb "$HUB_NAME" init 2>&1)"; then
+    init_out="$(crdb "$HUB_NAME" init 2>&1 || true)"
+    if echo "$init_out" | grep -qi "Cluster successfully initialized"; then
       echo "  ${init_out}"
       initialized=true
       break
@@ -285,7 +396,7 @@ deploy() {
   done
   [ "$initialized" = true ] || { echo "error: cockroach init did not succeed: ${init_out}" >&2; exit 1; }
 
-  echo "--- waiting for the cluster to form (3 live nodes) ---"
+  echo "--- waiting for the cluster to form (${#clusters[@]} live nodes) ---"
   local live=""
   for _ in $(seq 1 60); do
     live="$(count_live_nodes)"
@@ -305,6 +416,20 @@ deploy() {
 
 verify() {
   echo "=== Verification ==="
+
+  echo "--- DNS: every cluster resolves every peer's clusterset name ---"
+  collect_ips >/dev/null
+  if ! dns_matrix_ok; then
+    echo "error: DNS matrix check failed" >&2
+    exit 1
+  fi
+  local src tgt rec
+  for src in "${clusters[@]}"; do
+    for tgt in "${clusters[@]}"; do
+      rec="$(crdb_exec_getent "$src" "$(cs_name "$tgt")")"
+      echo "  ${src}: $(cs_name "$tgt") -> ${rec}"
+    done
+  done
 
   echo "--- node status (run on ${HUB_NAME}) ---"
   crdb "$HUB_NAME" node status | sed 's/^/  /'
@@ -332,7 +457,45 @@ verify() {
   local rows
   rows="$(crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.kv;" | awk 'NR==2 {print $1}')"
   echo "  total rows: ${rows}"
-  echo "Cross-cluster replication verified."
+  echo "DNS discovery and cross-cluster replication verified."
+}
+
+crdb_exec_getent() {
+  # Resolve a name from inside a cluster's pod and print the address.
+  local kc; kc="$(kubeconfig_for "$1")"
+  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" exec "$(pod_name "$1")" -- \
+    getent hosts "$2" 2>/dev/null | awk '{print $1; exit}'
+}
+
+dns_matrix_ok() {
+  # True when every cluster's pod resolves every peer's clusterset name to
+  # the expected address. Requires pod_ips to be populated.
+  local src tgt rec
+  for src in "${clusters[@]}"; do
+    for tgt in "${clusters[@]}"; do
+      rec="$(crdb_exec_getent "$src" "$(cs_name "$tgt")" 2>/dev/null || true)"
+      if [ "$rec" != "${pod_ips[$tgt]}" ]; then
+        return 1
+      fi
+    done
+  done
+  return 0
+}
+
+wait_dns_convergence() {
+  # Each cluster runs multiple CoreDNS replicas and they reload the patched
+  # Corefile at slightly different times, so lookups can transiently fail
+  # or hit a stale replica. Wait until the full resolution matrix holds.
+  echo "--- waiting for DNS to converge (every pod resolves every peer) ---"
+  local deadline=$((SECONDS + 300))
+  while ! dns_matrix_ok; do
+    if [ $SECONDS -ge $deadline ]; then
+      echo "error: DNS records did not converge within 300s" >&2
+      return 1
+    fi
+    sleep 5
+  done
+  echo "  DNS converged on all clusters"
 }
 
 fail_test() {
@@ -349,17 +512,29 @@ fail_test() {
   rows_before="$(crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.kv;" | awk 'NR==2 {print $1}')"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'pre-kill' FROM demo.kv;" >/dev/null
 
-  echo "--- deleting pod cockroachdb-0 on ${victim} ---"
-  KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" delete pod cockroachdb-0 --wait=false
-  sleep 5
+  echo "--- deleting pod $(pod_name "$victim") on ${victim} ---"
+  # --wait=true: block until the old pod object is gone, so the phase
+  # polling below observes the RECREATED pod, not the terminating one.
+  KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" delete "pod/$(pod_name "$victim")" --wait=true
 
   echo "--- writing through the outage (quorum must hold on the other clusters) ---"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'during-outage' FROM demo.kv;" >/dev/null
   echo "  write during outage: OK"
 
   echo "--- waiting for ${victim} node to rejoin ---"
+  local phase=""
+  for _ in $(seq 1 90); do
+    phase="$(KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" get "pod/$(pod_name "$victim")" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    [ "$phase" = "Running" ] && break
+    sleep 2
+  done
+  [ "$phase" = "Running" ] || { echo "error: $(pod_name "$victim") did not return to Running" >&2; exit 1; }
+  # The pod has a new external-IPAM address; re-register the DNS records so
+  # its wrapper unblocks and the name follows the new address.
+  register_dns
   KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" wait \
-    --for=condition=Ready pod/cockroachdb-0 --timeout=5m
+    --for=condition=Ready "pod/$(pod_name "$victim")" --timeout=5m
 
   local live=""
   for _ in $(seq 1 60); do
@@ -368,6 +543,19 @@ fail_test() {
     sleep 5
   done
   echo "  live nodes after rejoin: ${live:-0}"
+
+  echo "--- DNS follows the restarted node ---"
+  local rec=""
+  for _ in $(seq 1 60); do
+    rec="$(crdb_exec_getent "${clusters[1]}" "$(cs_name "$victim")" 2>/dev/null || true)"
+    [ "$rec" = "${pod_ips[$victim]}" ] && break
+    sleep 5
+  done
+  if [ "$rec" != "${pod_ips[$victim]}" ]; then
+    echo "error: ${clusters[1]} resolves $(cs_name "$victim") to '${rec}', want '${pod_ips[$victim]}'" >&2
+    exit 1
+  fi
+  echo "  ${clusters[1]} resolves $(cs_name "$victim") -> ${rec}"
 
   echo "--- data integrity ---"
   local rows_after
@@ -382,11 +570,16 @@ fail_test() {
 
 clean() {
   echo "=== Cleaning up CockroachDB on all clusters ==="
+  unregister_dns
   for cluster in "${clusters[@]}"; do
     local kc; kc="$(kubeconfig_for "$cluster")"
     echo "--- ${cluster} ---"
+    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete statefulset "$(svc_name "$cluster")" --ignore-not-found
+    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete service "$(svc_name "$cluster")" --ignore-not-found
+    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete "pvc/data-$(svc_name "$cluster")-0" --ignore-not-found
+    # Legacy resources from the previous join-ConfigMap design.
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete statefulset cockroachdb --ignore-not-found
-    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete pvc data-cockroachdb-0 --ignore-not-found
+    KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete "pvc/data-cockroachdb-0" --ignore-not-found
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete configmap cockroachdb-join --ignore-not-found
   done
   # Wait for the pods to be gone so their IPAM allocations are released.

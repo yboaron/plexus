@@ -77,19 +77,34 @@ gives one node per cluster):
 make kind-cockroachdb
 ```
 
-Deploys one CockroachDB node per cluster (3 nodes, RF=3) and verifies the
-demo story end to end:
+Deploys one CockroachDB node per cluster (3 nodes, RF=3) following the
+standard multi-cluster pattern — a per-cluster StatefulSet + headless
+Service, DNS-based peer discovery, and a static `--join` list — and
+verifies the demo story end to end:
 
-- a 3-node database cluster forms over the stretched subnet (pods discover
-  each other via a join-list ConfigMap built from their external-IPAM
-  addresses, then `cockroach init` bootstraps it);
-- a row written through the hub is readable from both spokes (cross-cluster
-  replication over the EVPN-stretched L2);
-- killing one cluster's node keeps the database writable through the outage
-  (Raft quorum 2/3), the node rejoins automatically, and the data-integrity
-  checks prove zero loss.
+- peer discovery uses stable MCS-convention names
+  (`<pod>.<svc>.<ns>.svc.clusterset.local`). The script registers them in
+  each cluster's CoreDNS (a marked `clusterset.local` zone block mapping
+  the names to the pods' external-IPAM addresses) — a manual stand-in for
+  a multi-cluster service-discovery controller. Nodes advertise themselves
+  by DNS name, so identity survives IP changes.
+- `cockroach init` bootstraps the cluster; 3 live nodes, one per cluster;
+- a row written through the hub is readable from both spokes
+  (cross-cluster replication over the EVPN-stretched L2);
+- killing one cluster's node keeps the database writable through the
+  outage (Raft quorum 2/3); the pod is recreated, DNS is re-registered,
+  the node rejoins, and data-integrity checks prove zero loss.
 
 Also usable directly: `contrib/cockroachdb.sh [deploy|verify|fail-test|clean|all]`.
+
+DNS registration backend: the script patches each cluster's CoreDNS
+Corefile (kind / vanilla clusters; CoreDNS reloads it automatically). On
+OCP the cluster DNS is operator-managed and hand-edits are reverted; the
+sanctioned equivalents are the `coredns-custom` ConfigMap (a
+`<name>.server` key holding the same block) or the
+`dns.operator.openshift.io` DNS CR's `spec.servers` forwarding — the same
+two mechanisms Submariner Lighthouse uses. The `register_dns` /
+`unregister_dns` functions are the seam to swap for an OCP backend.
 
 ## PoC limitations
 
