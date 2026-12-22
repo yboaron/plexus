@@ -21,7 +21,7 @@ on:
         description: "ovn-kubernetes fork repository"
         default: "yboaron/ovn-kubernetes"
       ovnk-ref:
-        description: "ovn-kubernetes ref (empty = the commit pinned in plexus go.mod)"
+        description: "ovn-kubernetes ref: branch or full commit SHA (empty = the commit pinned in plexus go.mod)"
         default: ""
       atlas-repository:
         description: "atlas-ipam repository"
@@ -66,17 +66,23 @@ jobs:
       # ovnk-ref only when deliberately testing ahead of the pin.
       - name: Resolve the OVN-K ref from go.mod
         id: ovnkref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -n "${{ inputs.ovnk-ref }}" ]; then
             ref="${{ inputs.ovnk-ref }}"
             echo "Using ovnk-ref from workflow input: ${ref}"
           else
-            ref="$(grep -oP '^replace github\.com/ovn-kubernetes/ovn-kubernetes/go-controller =>.* v0\.0\.0-\d+-\K[0-9a-f]+' go.mod)"
-            if [ -z "$ref" ]; then
+            short="$(grep -oP '^replace github\.com/ovn-kubernetes/ovn-kubernetes/go-controller =>.* v0\.0\.0-\d+-\K[0-9a-f]+' go.mod)"
+            if [ -z "$short" ]; then
               echo "error: could not find the ovn-kubernetes fork pin in go.mod" >&2
               exit 1
             fi
-            echo "Using the OVN-K commit pinned in go.mod: ${ref}"
+            # git fetch needs a full 40-char SHA or a ref name; short SHAs are
+            # not valid fetch refs. Resolve the pin to its full SHA via the
+            # GitHub API (works for any commit reachable from a branch).
+            ref="$(gh api "repos/${{ inputs.ovnk-repository }}/commits/${short}" --jq .sha)"
+            echo "Using the OVN-K commit pinned in go.mod: ${short} -> ${ref}"
           fi
           echo "ref=${ref}" >> "$GITHUB_OUTPUT"
 
