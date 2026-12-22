@@ -419,8 +419,19 @@ verify() {
 
   echo "--- DNS: every cluster resolves every peer's clusterset name ---"
   collect_ips >/dev/null
-  if ! dns_matrix_ok; then
-    echo "error: DNS matrix check failed" >&2
+  # Transient lookup failures (a slow kubectl exec returns nothing) are
+  # indistinguishable from real mismatches in a one-shot check; retry so
+  # only a persistent mismatch fails the verification.
+  local dns_ok=false
+  for _ in $(seq 1 36); do
+    if dns_matrix_ok; then
+      dns_ok=true
+      break
+    fi
+    sleep 5
+  done
+  if [ "$dns_ok" != true ]; then
+    echo "error: DNS matrix check failed (mismatches above)" >&2
     exit 1
   fi
   local src tgt rec
@@ -469,12 +480,16 @@ crdb_exec_getent() {
 
 dns_matrix_ok() {
   # True when every cluster's pod resolves every peer's clusterset name to
-  # the expected address. Requires pod_ips to be populated.
+  # the expected address. Requires pod_ips to be populated. Mismatches are
+  # printed to stderr — a transient exec failure resolves to an empty
+  # address and looks like a mismatch, so callers that distinguish
+  # transient from persistent must retry.
   local src tgt rec
   for src in "${clusters[@]}"; do
     for tgt in "${clusters[@]}"; do
       rec="$(crdb_exec_getent "$src" "$(cs_name "$tgt")" 2>/dev/null || true)"
       if [ "$rec" != "${pod_ips[$tgt]}" ]; then
+        echo "  [dns] ${src} -> $(cs_name "$tgt"): got '${rec}', want '${pod_ips[$tgt]}'" >&2
         return 1
       fi
     done
