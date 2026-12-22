@@ -1,0 +1,57 @@
+name: Build OVN-K Image
+
+# Builds the OVN-Kubernetes image from the external-IPAM fork and pushes it
+# to GHCR, so "Demo Verification" runs can skip the slow build (~20-40 min).
+# Run once before the first demo run, and again whenever the OVN-K branch
+# changes meaningfully.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ovnk-repository:
+        description: "ovn-kubernetes fork repository"
+        default: "yboaron/ovn-kubernetes"
+      ovnk-ref:
+        description: "ovn-kubernetes ref"
+        default: "poc/external-ipam"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-push:
+    name: Build and push the OVN-K fedora image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/codeql 2>/dev/null || true
+          df -h /
+
+      - name: Checkout the OVN-Kubernetes fork
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.ovnk-repository }}
+          ref: ${{ inputs.ovnk-ref }}
+
+      # Same invocation the kind scripts use (contrib/plexus-kind-common.sh,
+      # build_ovn_image), against the same tag the demo expects.
+      - name: Build the image
+        run: |
+          make -C dist/images \
+            IMAGE=localhost/ovn-daemonset-fedora:ext-ipam \
+            OCI_BIN=docker \
+            fedora-image
+          docker image inspect localhost/ovn-daemonset-fedora:ext-ipam --format 'built {{.Id}}'
+
+      - name: Push to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+          docker tag localhost/ovn-daemonset-fedora:ext-ipam \
+            "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam"
+          docker push "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam"

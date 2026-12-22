@@ -1,0 +1,141 @@
+name: Demo Verification
+
+# Runs the full external-IPAM + CockroachDB demo on a fresh GitHub runner:
+# three kind clusters, stretched L2 CUDN, external IPAM, the database, and
+# the fail test. This is the only automated check that exercises the bug
+# class this project actually hit (integration-level), and it doubles as a
+# reproducibility proof: a green run here means "works on a clean machine",
+# not just on the author's laptop.
+#
+# Usage: Actions tab -> Demo Verification -> Run workflow -> select the
+# poc/external-ipam branch. Expect ~25-35 min with a cached OVN-K image,
+# ~45-75 min when it builds the image in-workflow.
+#
+# Prerequisite (once, and after OVN-K branch changes): run the
+# "Build OVN-K Image" workflow so the cached image exists in GHCR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ovnk-repository:
+        description: "ovn-kubernetes fork repository"
+        default: "yboaron/ovn-kubernetes"
+      ovnk-ref:
+        description: "ovn-kubernetes ref"
+        default: "poc/external-ipam"
+      atlas-repository:
+        description: "atlas-ipam repository"
+        default: "yboaron/atlas-ipam-dev"
+      atlas-ref:
+        description: "atlas-ipam ref"
+        default: "feat/okep-6831-server"
+      use-cached-ovn-image:
+        description: "Pull the OVN-K image from GHCR instead of building"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  demo:
+    name: Bring up the environment and run the demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # One node per cluster keeps the run inside the runner's 16GB RAM and
+      # matches the one-CockroachDB-node-per-cluster demo topology.
+      CLUSTERS: "3"
+      WORKERS: "0"
+    steps:
+      - name: Free disk space (kind + the OVN-K image need headroom)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/codeql 2>/dev/null || true
+          sudo docker system prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Checkout plexus
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Sibling directories match the layout the scripts default to
+      # (../ovn-kubernetes-ext-ipam, ../atlas-ipam-dev).
+      - name: Checkout the OVN-Kubernetes fork
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.ovnk-repository }}
+          ref: ${{ inputs.ovnk-ref }}
+          path: ../ovn-kubernetes-ext-ipam
+
+      - name: Checkout atlas-ipam
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.atlas-repository }}
+          ref: ${{ inputs.atlas-ref }}
+          path: ../atlas-ipam-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install kind, kubectl, helm
+        run: |
+          curl -sSLo ./kind https://kind.k8s.io/dl/latest/kind
+          sudo install -m 0755 ./kind /usr/local/bin/kind
+          KUBECTL_VER="$(curl -sSL https://dl.k8s.io/release/stable.txt)"
+          curl -sSLo ./kubectl "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl"
+          sudo install -m 0755 ./kubectl /usr/local/bin/kubectl
+          curl -sSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          kind version
+          kubectl version --client=true
+          helm version --short
+
+      - name: Pull the cached OVN-K image (falls back to building in-workflow)
+        if: ${{ inputs.use-cached-ovn-image }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+          if docker pull "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam"; then
+            docker tag "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam" \
+              localhost/ovn-daemonset-fedora:ext-ipam
+            echo "Cached image pulled; the bring-up will skip the OVN-K build."
+          else
+            echo "No cached image; the bring-up will build it (slow, ~20-40 min extra)."
+          fi
+
+      - name: Bring up the environment (3 clusters, external IPAM, stretched AND)
+        run: |
+          set -o pipefail
+          make kind-external-ipam 2>&1 | tee bringup.log
+
+      - name: Deploy and verify CockroachDB on the stretched subnet
+        run: |
+          set -o pipefail
+          make kind-cockroachdb 2>&1 | tee cockroachdb.log
+
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: |
+          echo "=== docker ps ==="
+          docker ps -a 2>/dev/null || true
+          echo "=== kind clusters ==="
+          kind get clusters 2>/dev/null || true
+          for kc in "$HOME"/plexus-*.conf; do
+            [ -f "$kc" ] || continue
+            echo "=== $(basename "$kc") ==="
+            KUBECONFIG="$kc" kubectl get pods -A 2>/dev/null || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-logs
+          path: |
+            bringup.log
+            cockroachdb.log
+          if-no-files-found: ignore
