@@ -21,8 +21,8 @@ on:
         description: "ovn-kubernetes fork repository"
         default: "yboaron/ovn-kubernetes"
       ovnk-ref:
-        description: "ovn-kubernetes ref"
-        default: "poc/external-ipam"
+        description: "ovn-kubernetes ref (empty = the commit pinned in plexus go.mod)"
+        default: ""
       atlas-repository:
         description: "atlas-ipam repository"
         default: "yboaron/atlas-ipam-dev"
@@ -59,13 +59,34 @@ jobs:
       - name: Checkout plexus
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # The OVN-K dependency is pinned in plexus's go.mod (the `replace`
+      # directive pointing at the fork). By default the workflow checks out
+      # exactly that commit, so the image built from this checkout matches
+      # the module the plexus controller binary compiles against. Override
+      # ovnk-ref only when deliberately testing ahead of the pin.
+      - name: Resolve the OVN-K ref from go.mod
+        id: ovnkref
+        run: |
+          if [ -n "${{ inputs.ovnk-ref }}" ]; then
+            ref="${{ inputs.ovnk-ref }}"
+            echo "Using ovnk-ref from workflow input: ${ref}"
+          else
+            ref="$(grep -oP '^replace github\.com/ovn-kubernetes/ovn-kubernetes/go-controller =>.* v0\.0\.0-\d+-\K[0-9a-f]+' go.mod)"
+            if [ -z "$ref" ]; then
+              echo "error: could not find the ovn-kubernetes fork pin in go.mod" >&2
+              exit 1
+            fi
+            echo "Using the OVN-K commit pinned in go.mod: ${ref}"
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
       # Sibling directories match the layout the scripts default to
       # (../ovn-kubernetes-ext-ipam, ../atlas-ipam-dev).
       - name: Checkout the OVN-Kubernetes fork
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.ovnk-repository }}
-          ref: ${{ inputs.ovnk-ref }}
+          ref: ${{ steps.ovnkref.outputs.ref }}
           path: ../ovn-kubernetes-ext-ipam
 
       - name: Checkout atlas-ipam
