@@ -118,12 +118,21 @@ jobs:
 
       - name: Install kind, kubectl, helm
         run: |
-          curl -sSLo ./kind https://kind.k8s.io/dl/latest/kind
+          # kind from GitHub releases — kind.k8s.io was unreachable from
+          # runners, while github.com infrastructure resolved reliably.
+          KIND_VER="$(curl -sSL --retry 5 --retry-all-errors \
+            https://api.github.com/repos/kubernetes-sigs/kind/releases/latest | \
+            grep -oP '"tag_name":\s*"\K[^"]+')"
+          echo "kind ${KIND_VER}"
+          curl -sSLo ./kind --retry 5 --retry-all-errors \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VER}/kind-linux-amd64"
           sudo install -m 0755 ./kind /usr/local/bin/kind
-          KUBECTL_VER="$(curl -sSL https://dl.k8s.io/release/stable.txt)"
-          curl -sSLo ./kubectl "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl"
+          KUBECTL_VER="$(curl -sSL --retry 5 --retry-all-errors https://dl.k8s.io/release/stable.txt)"
+          curl -sSLo ./kubectl --retry 5 --retry-all-errors \
+            "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl"
           sudo install -m 0755 ./kubectl /usr/local/bin/kubectl
-          curl -sSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          curl -sSL --retry 5 --retry-all-errors \
+            https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
           kind version
           kubectl version --client=true
           helm version --short
