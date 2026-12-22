@@ -80,21 +80,29 @@ jobs:
           fi
           echo "ref=${ref}" >> "$GITHUB_OUTPUT"
 
-      # Sibling directories match the layout the scripts default to
-      # (../ovn-kubernetes-ext-ipam, ../atlas-ipam-dev).
-      - name: Checkout the OVN-Kubernetes fork
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ inputs.ovnk-repository }}
-          ref: ${{ steps.ovnkref.outputs.ref }}
-          path: ../ovn-kubernetes-ext-ipam
+      # Sibling directories match the layout the kind scripts default to
+      # (../ovn-kubernetes-ext-ipam, ../atlas-ipam-dev). actions/checkout
+      # cannot write outside the workspace, so clone via git instead; the
+      # parent of the workspace is runner-writable.
+      - name: Clone the OVN-Kubernetes fork (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../ovn-kubernetes-ext-ipam"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.ovnk-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ steps.ovnkref.outputs.ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "ovn-kubernetes @ ${{ steps.ovnkref.outputs.ref }}:"
+          git -C "$dir" log --oneline -1
 
-      - name: Checkout atlas-ipam
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ inputs.atlas-repository }}
-          ref: ${{ inputs.atlas-ref }}
-          path: ../atlas-ipam-dev
+      - name: Clone atlas-ipam (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.atlas-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ inputs.atlas-ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "atlas-ipam @ ${{ inputs.atlas-ref }}:"
+          git -C "$dir" log --oneline -1
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
