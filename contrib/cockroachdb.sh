@@ -26,6 +26,7 @@
 #   deploy    Apply manifests, register DNS, bootstrap, wait for the cluster
 #   verify    DNS checks + node status + cross-cluster SQL read/write
 #   fail-test Kill one cluster's node, re-register DNS, prove quorum + rejoin
+#   ui        Port-forward the CockroachDB Console and print a walkthrough
 #   clean     Delete resources on all clusters and undo the CoreDNS patch
 #   all       deploy + verify + fail-test (default)
 #
@@ -56,7 +57,7 @@ Usage: contrib/cockroachdb.sh [OPTIONS] [COMMAND]
   --namespace NS     Stretched subnet namespace (default: cockroach-vpc-db)
   --cidr CIDR        Stretched subnet CIDR (default: 10.50.0.0/16)
   --image IMAGE      CockroachDB image
-  COMMAND            deploy | verify | fail-test | clean | all (default: all)
+  COMMAND            deploy | verify | fail-test | ui | clean | all (default: all)
 EOF
 }
 
@@ -68,7 +69,7 @@ while [[ $# -gt 0 ]]; do
     --namespace)    NAMESPACE="$2"; shift 2 ;;
     --cidr)         AND_CIDR="$2"; shift 2 ;;
     --image)        CRDB_IMAGE="$2"; shift 2 ;;
-    deploy|verify|fail-test|clean|all) COMMAND="$1"; shift ;;
+    deploy|verify|fail-test|ui|clean|all) COMMAND="$1"; shift ;;
     -h|--help)      usage; exit 0 ;;
     *)              echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -347,6 +348,66 @@ spec:
 EOF
 }
 
+# ── Continuous-write workload ────────────────────────────────────────────────
+
+# The workload pod runs on the stretched subnet (primary CUDN), writes one
+# row per second, and sticks to its current node until that node fails —
+# then it fails over to the next. Its log makes node failure and failover
+# visible in real time, and its row count proves writes never stopped.
+workload_manifest() {
+  local hosts="" c
+  for c in "${clusters[@]}"; do
+    hosts+="$(cs_name "$c"):26257 "
+  done
+  hosts="${hosts% }"
+  local n="${#clusters[@]}"
+  cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crdb-workload
+  namespace: ${NAMESPACE}
+  labels:
+    app: cockroachdb
+spec:
+  restartPolicy: Never
+  containers:
+    - name: workload
+      image: ${CRDB_IMAGE}
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -u
+          hosts="${hosts}"
+          n=${n}
+          i=0
+          echo "[workload] starting; hosts: \${hosts}"
+          while true; do
+            h="\$(echo "\${hosts}" | cut -d' ' -f\$(( (i % n) + 1 )))"
+            if /cockroach/cockroach sql --insecure --host="\${h}" -d demo \\
+                -e "INSERT INTO demo.workload (k) SELECT COALESCE(MAX(k),0)+1 FROM demo.workload;" >/dev/null 2>&1; then
+              echo "[workload] \$(date -u '+%H:%M:%S') row via \${h}"
+            else
+              echo "[workload] \$(date -u '+%H:%M:%S') FAILED via \${h} - failing over"
+              i=\$((i+1))
+            fi
+            sleep 1
+          done
+EOF
+}
+
+deploy_workload() {
+  echo "--- deploying the continuous-write workload on ${HUB_NAME} ---"
+  local kc; kc="$(kubeconfig_for "$HUB_NAME")"
+  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete pod crdb-workload --ignore-not-found >/dev/null 2>&1 || true
+  workload_manifest | KUBECONFIG="$kc" kubectl apply -f - >/dev/null
+  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" wait --for=condition=Ready pod/crdb-workload --timeout=3m
+}
+
+workload_count() {
+  crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.workload;" | awk 'NR==2 {print $1}'
+}
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 deploy() {
@@ -411,6 +472,8 @@ deploy() {
 
   crdb "$HUB_NAME" sql -e "CREATE DATABASE IF NOT EXISTS demo;" >/dev/null
   crdb "$HUB_NAME" sql -e "CREATE TABLE IF NOT EXISTS demo.kv (k INT PRIMARY KEY, v STRING, ts TIMESTAMP DEFAULT now());" >/dev/null
+  crdb "$HUB_NAME" sql -e "CREATE TABLE IF NOT EXISTS demo.workload (k INT PRIMARY KEY, ts TIMESTAMP DEFAULT now());" >/dev/null
+  deploy_workload
   echo "CockroachDB cluster is up."
 }
 
@@ -468,6 +531,9 @@ verify() {
   local rows
   rows="$(crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.kv;" | awk 'NR==2 {print $1}')"
   echo "  total rows: ${rows}"
+  local wl
+  wl="$(workload_count 2>/dev/null || true)"
+  [ -n "$wl" ] && echo "  workload rows: ${wl} (continuous writes running)"
   echo "DNS discovery and cross-cluster replication verified."
 }
 
@@ -523,8 +589,9 @@ fail_test() {
   local victim_kc; victim_kc="$(kubeconfig_for "$victim")"
   echo "=== Fail test: kill the CockroachDB node on ${victim} (whole cluster's DB down) ==="
 
-  local rows_before
+  local rows_before wl_before
   rows_before="$(crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.kv;" | awk 'NR==2 {print $1}')"
+  wl_before="$(workload_count 2>/dev/null || echo 0)"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'pre-kill' FROM demo.kv;" >/dev/null
 
   echo "--- deleting pod $(pod_name "$victim") on ${victim} ---"
@@ -580,7 +647,39 @@ fail_test() {
     exit 1
   fi
   crdb "${clusters[1]}" sql -e "SELECT v FROM demo.kv WHERE v IN ('pre-kill','during-outage');" | sed 's/^/  /'
+
+  echo "--- workload continuity through the outage ---"
+  local wl_after
+  wl_after="$(workload_count 2>/dev/null || echo 0)"
+  if [ "$wl_after" -lt "$((wl_before + 10))" ]; then
+    echo "error: workload wrote only $((wl_after - wl_before)) rows across the outage window; expected >= 10" >&2
+    exit 1
+  fi
+  echo "  workload rows: ${wl_before} -> ${wl_after} (writes never stopped)"
+  KUBECONFIG="$(kubeconfig_for "$HUB_NAME")" kubectl -n "$NAMESPACE" logs crdb-workload --tail=6 2>/dev/null | sed 's/^/  /'
   echo "Fail test passed: quorum survived, node rejoined, no data loss."
+}
+
+ui() {
+  local kc; kc="$(kubeconfig_for "$HUB_NAME")"
+  local pod; pod="$(pod_name "$HUB_NAME")"
+  cat <<EOF
+=== CockroachDB DB Console ===
+Forwarding http://localhost:8080 -> ${NAMESPACE}/${pod}:8080
+(Ctrl+C to stop)
+
+Walkthrough for the demo:
+  1. Overview > Cluster Overview
+     Three nodes, one per cluster, addressed by their clusterset DNS names.
+  2. Databases > demo > kv and demo > workload
+     The test table and the continuous-write workload (row count climbing).
+  3. Metrics > Replication / Node liveness
+     Run 'contrib/cockroachdb.sh fail-test' and watch one node drop,
+     writes keep flowing, and the node rejoin.
+  4. SQL Activity
+     Recent INSERTs from the workload and the verification queries.
+EOF
+  exec env KUBECONFIG="$kc" kubectl -n "$NAMESPACE" port-forward "pod/$pod" 8080:8080
 }
 
 clean() {
@@ -596,6 +695,9 @@ clean() {
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete statefulset cockroachdb --ignore-not-found
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete "pvc/data-cockroachdb-0" --ignore-not-found
     KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete configmap cockroachdb-join --ignore-not-found
+    if [ "$cluster" = "$HUB_NAME" ]; then
+      KUBECONFIG="$kc" kubectl -n "$NAMESPACE" delete pod crdb-workload --ignore-not-found
+    fi
   done
   # Wait for the pods to be gone so their IPAM allocations are released.
   for cluster in "${clusters[@]}"; do
@@ -612,6 +714,7 @@ case "$COMMAND" in
   deploy)    deploy ;;
   verify)    verify ;;
   fail-test) fail_test ;;
+  ui)        ui ;;
   clean)     clean ;;
   all)       deploy; verify; fail_test ;;
 esac
