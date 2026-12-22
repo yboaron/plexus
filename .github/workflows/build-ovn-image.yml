@@ -47,11 +47,17 @@ jobs:
             fedora-image
           docker image inspect localhost/ovn-daemonset-fedora:ext-ipam --format 'built {{.Id}}'
 
-      - name: Push to GHCR
+      # Push tagged by the commit SHA (what Demo Verification pulls — this
+      # makes a stale cache impossible) plus a mutable human-friendly alias.
+      - name: Push to GHCR (commit SHA tag + alias)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          sha="$(git rev-parse HEAD)"
+          echo "built from ${sha}"
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
-          docker tag localhost/ovn-daemonset-fedora:ext-ipam \
-            "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam"
-          docker push "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:ext-ipam"
+          for tag in "${sha}" "ext-ipam"; do
+            docker tag localhost/ovn-daemonset-fedora:ext-ipam \
+              "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:${tag}"
+            docker push "ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:${tag}"
+          done
