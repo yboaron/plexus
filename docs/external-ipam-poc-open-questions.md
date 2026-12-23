@@ -75,17 +75,22 @@ services; currently required by External IPAM"). Populate from the
 platform's identity source (fleet manager / OCP infrastructureName).
 **Resolve in:** OKEP-6831 review comment; plexus/ovnk deployment tooling.
 
-### 5. Restart reconcile (orphan release)
+### 5. Restart reconcile (orphan release) — RESOLVED
 
 **Q:** How are allocations of pods deleted while cluster-manager was down
 released?
-**Context:** Explicit `TODO(OKEP-6831)` in `network_cluster_controller.go`.
-The contract's list endpoint is cluster-scoped, so a reconcile can't touch
-other clusters' allocations; the hard part is building the live-workload
-set reliably (pod→NAD mapping that `pod.PodAllocator.Sync` owns).
-**Direction:** Wire `ReleaseOrphans` to that sync; a merely incomplete
-live set would release addresses from under running pods — must be exact.
-**Resolve in:** ovnk `poc/external-ipam` branch.
+**Answer:** `ReleaseOrphans` now runs from `networkClusterController.Start`,
+after the pod and IPAMClaim informers have synced, and repeats every 10
+minutes. The live set is built from two halves —
+`PodAllocator.LiveAllocationOwners` (reusing the same NAD mapping
+`reconcile()` uses) and `IPAMClaimReconciler.LiveAllocationOwners` (the
+reservations that outlive their pods). Both fail closed: any error
+abandons the pass rather than narrowing it, because releasing against an
+incomplete set would take addresses from running pods.
+**Verified by:** `contrib/verify-restart-reconcile.sh`, which reproduces
+the exact leak window (delete a pod with cluster-manager scaled to zero)
+and asserts both that the orphan is released and that an untouched pod
+keeps its address.
 
 ### 6. IPAMClaim / `owner` semantics for External networks
 

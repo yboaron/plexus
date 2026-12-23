@@ -12,7 +12,6 @@ require (
 	k8s.io/apimachinery v0.37.1
 	k8s.io/client-go v0.37.1
 	sigs.k8s.io/controller-runtime v0.25.2
-	sigs.k8s.io/yaml v1.6.0
 )
 
 require (
@@ -91,6 +90,7 @@ require (
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
+	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
 tool (
@@ -103,4 +103,4 @@ tool (
 // the feature lands in an upstream release. To hack on a local OVN-K checkout
 // instead, override it with:
 //   go mod edit -replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller=../ovn-kubernetes-ext-ipam/go-controller
-replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => github.com/yboaron/ovn-kubernetes/go-controller v0.0.0-20261220102020-1b822bf03fb7
+replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => github.com/yboaron/ovn-kubernetes/go-controller v0.0.0-20261223125242-e6628d1fcdd4

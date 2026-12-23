@@ -83,6 +83,7 @@ Client → cockroachdb.cockroach-vpc-db.svc.clusterset.local:26257  (ONE name)
 ```bash
 make kind-external-ipam CLUSTERS=3 WORKERS=0   # ~25 min (bring up everything)
 make kind-cockroachdb                           # ~5 min  (deploy DB, run tests)
+make kind-restart-reconcile                     # ~3 min  (orphan release)
 ```
 
 Or use CI: Actions → **Demo Verification** → Run workflow (same thing on a
@@ -107,6 +108,13 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 - Write via hub, read via both spokes → cross-cluster replication
 - Workload rows climbing → continuous writes are running
 
+**Restart reconcile** (`verify-restart-reconcile.sh`):
+- Delete a pod while cluster-manager is scaled to zero → the allocation is
+  orphaned (no event will ever release it)
+- Restart cluster-manager → **the orphan is released**
+- An untouched pod keeps the same address → **the reconcile is selective,
+  not a wipe**
+
 **Fail test** (`cockroachdb.sh fail-test`):
 - Kill a node → write during the outage succeeds → **Raft quorum holds (2/3)**
 - Dead node's IP drops from the virtual name → **DNS follows fleet health**
@@ -129,7 +137,7 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 
 See [external-ipam-poc-open-questions.md](external-ipam-poc-open-questions.md)
 for the full list — notably service-based discovery (blocked on upstream
-PR #6794), mTLS, atlas HA, restart reconcile, and the OCP deployment model.
+PR #6794), mTLS, atlas HA, and the OCP deployment model.
 
 ## Repository layout
 

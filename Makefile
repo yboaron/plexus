@@ -193,3 +193,8 @@ kind-external-ipam-delete: ## Tear down the external IPAM kind environment (any 
 .PHONY: kind-cockroachdb
 kind-cockroachdb: ## Deploy and verify CockroachDB on the stretched subnet (one node per cluster)
 	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1))
+
+.PHONY: kind-restart-reconcile
+kind-restart-reconcile: ## Verify orphaned external-IPAM allocations are released on cluster-manager restart
+	OCI_BIN=$(OCI_BIN) contrib/verify-restart-reconcile.sh \
+	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)

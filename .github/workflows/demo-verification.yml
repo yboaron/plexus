@@ -168,6 +168,13 @@ jobs:
           set -o pipefail
           make kind-cockroachdb 2>&1 | tee cockroachdb.log
 
+      # Runs after CockroachDB so the reconcile has real allocations to leave
+      # alone, not just the two pods the test makes itself.
+      - name: Verify the external-IPAM restart reconcile
+        run: |
+          set -o pipefail
+          make kind-restart-reconcile 2>&1 | tee restart-reconcile.log
+
       - name: Diagnostics (on failure)
         if: failure()
         run: |
@@ -189,4 +196,5 @@ jobs:
           path: |
             bringup.log
             cockroachdb.log
+            restart-reconcile.log
           if-no-files-found: ignore
