@@ -148,21 +148,24 @@ pod_ready() {
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = "True" ]
 }
 
+# collect_ips [exclude...]
+# Collect stretched-subnet IPs for all clusters. By default ALL pods with
+# an address are included in the DNS registration — this is required for
+# bootstrap: pods block on DNS before becoming Ready, so excluding
+# non-Ready pods would deadlock (nothing resolves → pods never start).
+# The fail test passes an explicit exclude list to drop a killed node.
 collect_ips() {
-  # Collect stretched-subnet IPs; pods that are not Ready contribute no
-  # record, so DNS registration follows fleet health. A missing IP for a
-  # Ready-waiting pod is still collected (bootstrap needs it) — only the
-  # DNS block skips non-Ready pods, via the ready_clusters list.
+  local excluded=" $* "
   local c
   ready_clusters=()
   for c in "${clusters[@]}"; do
-    pod_ips["$c"]="$(pod_ip "$c")"
-    if pod_ready "$c"; then
-      ready_clusters+=("$c")
-      echo "  $c: ${pod_ips[$c]} (ready)"
-    else
-      echo "  $c: ${pod_ips[$c]} (NOT ready - excluded from DNS)"
+    if [[ "$excluded" == *" $c "* ]]; then
+      echo "  $c: (excluded - killed node)"
+      continue
     fi
+    pod_ips["$c"]="$(pod_ip "$c")"
+    ready_clusters+=("$c")
+    echo "  $c: ${pod_ips[$c]}"
   done
 }
 
@@ -245,8 +248,10 @@ PYEOF
 }
 
 register_dns() {
+  # register_dns [exclude...] — pass cluster names to exclude from the
+  # records (e.g. a killed node during the fail test).
   echo "--- registering clusterset DNS records (all clusters) ---"
-  collect_ips
+  collect_ips "$@"
   local block; block="$(mktemp)"
   write_zone_block "$block"
   local c
@@ -616,9 +621,14 @@ fail_test() {
   local victim_kc; victim_kc="$(kubeconfig_for "$victim")"
   echo "=== Fail test: kill the CockroachDB node on ${victim} (whole cluster's DB down) ==="
 
-  local rows_before wl_before
+  # Populate pod_ips (needed for the dead-IP check below); standalone
+  # fail-test runs haven't called collect_ips yet.
+  collect_ips >/dev/null
+
+  local rows_before wl_before victim_ip_before
   rows_before="$(crdb "$HUB_NAME" sql -e "SELECT count(*) FROM demo.kv;" | awk 'NR==2 {print $1}')"
   wl_before="$(workload_count 2>/dev/null || echo 0)"
+  victim_ip_before="${pod_ips[$victim]}"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'pre-kill' FROM demo.kv;" >/dev/null
 
   echo "--- deleting pod $(pod_name "$victim") on ${victim} ---"
@@ -626,11 +636,10 @@ fail_test() {
   # polling below observes the RECREATED pod, not the terminating one.
   KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" delete "pod/$(pod_name "$victim")" --wait=true
 
-  # Re-register DNS NOW, while the victim pod is absent: its Ready check
-  # fails, so its per-pod record AND its virtual-name A record drop, and
-  # clients stop being pointed at the dead IP. Re-registration repeats
-  # after the pod is back to follow its new address.
-  register_dns
+  # Re-register DNS NOW, explicitly excluding the victim so its per-pod
+  # record AND its virtual-name A record drop, and clients stop being
+  # pointed at the dead IP. Re-registration repeats after the pod is back.
+  register_dns "$victim"
 
   echo "--- writing through the outage (quorum must hold on the other clusters) ---"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'during-outage' FROM demo.kv;" >/dev/null
@@ -642,7 +651,7 @@ fail_test() {
   local virt_ips="" deadline=$((SECONDS + 180))
   while :; do
     virt_ips="$(crdb_exec_getent_all "$HUB_NAME" "$(cs_virtual_name)" 2>/dev/null || true)"
-    if ! echo "$virt_ips" | grep -q "^${pod_ips[$victim]}$"; then
+    if ! echo "$virt_ips" | grep -q "^${victim_ip_before}$"; then
       break
     fi
     if [ $SECONDS -ge $deadline ]; then
