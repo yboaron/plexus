@@ -40,7 +40,6 @@ This command can be used standalone or as a kubectl plugin (kubectl plexus).`,
 	cmd.AddCommand(newDescribeCommand(clientFn))
 	cmd.AddCommand(newAddSubnetCommand(clientFn))
 	cmd.AddCommand(newDeleteSubnetCommand(clientFn))
-	cmd.AddCommand(newObservabilityCommand(clientFn))
 	cmd.AddCommand(newVersionCommand())
 
 	return cmd
