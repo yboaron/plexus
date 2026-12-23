@@ -100,9 +100,13 @@ cidr_regex="${PREFIX//./\\.}[0-9]+\\.[0-9]+"
 
 # Stable names, following the MCS headless-service convention:
 #   <pod>.<svc>.<namespace>.svc.clusterset.local
+# Plus one virtual service name resolving to ALL live nodes, so clients
+# need a single point of contact:
+#   cockroachdb.<namespace>.svc.clusterset.local
 svc_name() { echo "cockroachdb-$1"; }
 pod_name() { echo "cockroachdb-$1-0"; }
 cs_name()  { echo "$(pod_name "$1").$(svc_name "$1").${NAMESPACE}.svc.clusterset.local"; }
+cs_virtual_name() { echo "cockroachdb.${NAMESPACE}.svc.clusterset.local"; }
 
 join_list() {
   local list="" c
@@ -134,11 +138,31 @@ pod_ip() {
   return 1
 }
 
+pod_ready() {
+  # True when the cluster's pod is Ready (used for health-aware DNS: a
+  # down node's IP is dropped from the records so clients stop trying it).
+  local kc pod
+  kc="$(kubeconfig_for "$1")"
+  pod="$(pod_name "$1")"
+  [ "$(KUBECONFIG="$kc" kubectl -n "$NAMESPACE" get pod "$pod" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = "True" ]
+}
+
 collect_ips() {
+  # Collect stretched-subnet IPs; pods that are not Ready contribute no
+  # record, so DNS registration follows fleet health. A missing IP for a
+  # Ready-waiting pod is still collected (bootstrap needs it) — only the
+  # DNS block skips non-Ready pods, via the ready_clusters list.
   local c
+  ready_clusters=()
   for c in "${clusters[@]}"; do
     pod_ips["$c"]="$(pod_ip "$c")"
-    echo "  $c: ${pod_ips[$c]}"
+    if pod_ready "$c"; then
+      ready_clusters+=("$c")
+      echo "  $c: ${pod_ips[$c]} (ready)"
+    else
+      echo "  $c: ${pod_ips[$c]} (NOT ready - excluded from DNS)"
+    fi
   done
 }
 
@@ -163,14 +187,19 @@ ZONE_BEGIN="# plexus-clusterset-begin"
 ZONE_END="# plexus-clusterset-end"
 
 write_zone_block() {
-  # $1 = output file. Requires pod_ips to be populated.
+  # $1 = output file. Requires pod_ips and ready_clusters to be populated.
+  # Per-pod records give each node a stable identity (join lists,
+  # advertise-addr); the virtual name gives clients ONE hostname that
+  # resolves to every live node — drivers iterate A records at connect
+  # time, so a dead node is skipped without any client-side logic.
   local out=$1 c
   {
     echo "$ZONE_BEGIN"
     echo "clusterset.local:53 {"
     echo "    hosts {"
-    for c in "${clusters[@]}"; do
+    for c in "${ready_clusters[@]}"; do
       echo "        ${pod_ips[$c]} $(cs_name "$c")"
+      echo "        ${pod_ips[$c]} $(cs_virtual_name)"
     done
     echo "    }"
     echo "}"
@@ -350,17 +379,11 @@ EOF
 
 # ── Continuous-write workload ────────────────────────────────────────────────
 
-# The workload pod runs on the stretched subnet (primary CUDN), writes one
-# row per second, and sticks to its current node until that node fails —
-# then it fails over to the next. Its log makes node failure and failover
-# visible in real time, and its row count proves writes never stopped.
+# The workload pod runs on the stretched subnet (primary CUDN) and writes
+# one row per second via the SINGLE virtual service name. The driver
+# resolves the name, iterates the A records at connect time, and skips
+# dead nodes — the client never knows the topology or a failure happened.
 workload_manifest() {
-  local hosts="" c
-  for c in "${clusters[@]}"; do
-    hosts+="$(cs_name "$c"):26257 "
-  done
-  hosts="${hosts% }"
-  local n="${#clusters[@]}"
   cat <<EOF
 apiVersion: v1
 kind: Pod
@@ -378,18 +401,14 @@ spec:
       args:
         - |
           set -u
-          hosts="${hosts}"
-          n=${n}
-          i=0
-          echo "[workload] starting; hosts: \${hosts}"
+          host="$(cs_virtual_name):26257"
+          echo "[workload] starting; single point of contact: \${host}"
           while true; do
-            h="\$(echo "\${hosts}" | cut -d' ' -f\$(( (i % n) + 1 )))"
-            if /cockroach/cockroach sql --insecure --host="\${h}" -d demo \\
+            if /cockroach/cockroach sql --insecure --host="\${host}" -d demo \\
                 -e "INSERT INTO demo.workload (k) SELECT COALESCE(MAX(k),0)+1 FROM demo.workload;" >/dev/null 2>&1; then
-              echo "[workload] \$(date -u '+%H:%M:%S') row via \${h}"
+              echo "[workload] \$(date -u '+%H:%M:%S') row via \${host}"
             else
-              echo "[workload] \$(date -u '+%H:%M:%S') FAILED via \${h} - failing over"
-              i=\$((i+1))
+              echo "[workload] \$(date -u '+%H:%M:%S') write FAILED (node down, DNS not yet updated) - retrying"
             fi
             sleep 1
           done
@@ -544,6 +563,14 @@ crdb_exec_getent() {
     getent hosts "$2" 2>/dev/null | awk '{print $1; exit}'
 }
 
+crdb_exec_getent_all() {
+  # Resolve a name from inside a cluster's pod and print ALL addresses
+  # (one per line) — for the multi-record virtual service name.
+  local kc; kc="$(kubeconfig_for "$1")"
+  KUBECONFIG="$kc" kubectl -n "$NAMESPACE" exec "$(pod_name "$1")" -- \
+    getent hosts "$2" 2>/dev/null | awk '{print $1}'
+}
+
 dns_matrix_ok() {
   # True when every cluster's pod resolves every peer's clusterset name to
   # the expected address. Requires pod_ips to be populated. Mismatches are
@@ -599,9 +626,32 @@ fail_test() {
   # polling below observes the RECREATED pod, not the terminating one.
   KUBECONFIG="$victim_kc" kubectl -n "$NAMESPACE" delete "pod/$(pod_name "$victim")" --wait=true
 
+  # Re-register DNS NOW, while the victim pod is absent: its Ready check
+  # fails, so its per-pod record AND its virtual-name A record drop, and
+  # clients stop being pointed at the dead IP. Re-registration repeats
+  # after the pod is back to follow its new address.
+  register_dns
+
   echo "--- writing through the outage (quorum must hold on the other clusters) ---"
   crdb "$HUB_NAME" sql -e "INSERT INTO demo.kv (k, v) SELECT COALESCE(MAX(k),0)+1, 'during-outage' FROM demo.kv;" >/dev/null
   echo "  write during outage: OK"
+
+  echo "--- virtual name during the outage (missing the dead node) ---"
+  # CoreDNS reloads the patched zone on its own schedule (kubelet ConfigMap
+  # sync + reload poll, up to ~90s), so poll until the dead IP is gone.
+  local virt_ips="" deadline=$((SECONDS + 180))
+  while :; do
+    virt_ips="$(crdb_exec_getent_all "$HUB_NAME" "$(cs_virtual_name)" 2>/dev/null || true)"
+    if ! echo "$virt_ips" | grep -q "^${pod_ips[$victim]}$"; then
+      break
+    fi
+    if [ $SECONDS -ge $deadline ]; then
+      echo "error: dead node's IP still served for the virtual name after 180s" >&2
+      exit 1
+    fi
+    sleep 5
+  done
+  echo "  $(cs_virtual_name) -> $(echo "$virt_ips" | tr '\n' ' ') (dead node excluded)"
 
   echo "--- waiting for ${victim} node to rejoin ---"
   local phase=""
