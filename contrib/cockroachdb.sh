@@ -256,7 +256,13 @@ register_dns() {
   write_zone_block "$block"
   local c
   for c in "${clusters[@]}"; do
-    update_coredns "$(kubeconfig_for "$c")" "$block"
+    # Scale CoreDNS to a single replica: multiple replicas reload the
+    # patched zone independently, and on loaded CI runners the skew
+    # between them causes intermittent NXDOMAIN that no retry window
+    # reliably covers. One replica = one reload = deterministic.
+    local kc; kc="$(kubeconfig_for "$c")"
+    KUBECONFIG="$kc" kubectl -n kube-system scale deployment coredns --replicas=1 >/dev/null 2>&1 || true
+    update_coredns "$kc" "$block"
   done
   rm -f "$block"
 }
