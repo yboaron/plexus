@@ -25,78 +25,55 @@ Pulling that apart, there are four claims and the demo tests each one:
    hostname never learns anything happened. The IPAM service itself is also
    HA, since it is on the critical path for every pod start.
 
-Everything runs locally on kind, so a colleague can reproduce the whole thing
-on one machine. The pieces are deliberately arranged so that the move to real
-OCP clusters is a change of deployment, not of design — see
-[§11](#11-design-decisions-why-not-just-what).
+The whole environment runs locally on kind, on a single machine.
 
 ## 2. Software components
 
 | Component | Repo / branch | Role |
 |---|---|---|
-| **OVN-Kubernetes (fork)** | [yboaron/ovn-kubernetes @ `poc/external-ipam`](https://github.com/yboaron/ovn-kubernetes/tree/poc/external-ipam) | CNI, EVPN data plane, and the **external IPAM client** |
-| **atlas-ipam** | [yboaron/atlas-ipam-dev @ `feat/okep-6831-server`](https://github.com/yboaron/atlas-ipam-dev/tree/feat/okep-6831-server) | The **external IPAM server** (the plugin side of the contract) |
-| **Plexus** | [yboaron/plexus @ `poc/external-ipam`](https://github.com/yboaron/plexus/tree/poc/external-ipam) (this repo) | Orchestrates the AND into per-cluster network resources |
+| **OVN-Kubernetes (fork)** | [yboaron/ovn-kubernetes @ `poc/external-ipam`](https://github.com/yboaron/ovn-kubernetes/tree/poc/external-ipam) | OVN-K with **CUDN external-IPAM support** |
+| **atlas-ipam** | [yboaron/atlas-ipam-dev @ `feat/okep-6831-server`](https://github.com/yboaron/atlas-ipam-dev/tree/feat/okep-6831-server) | The **external IPAM server** |
+| **Plexus** | [yboaron/plexus @ `poc/external-ipam`](https://github.com/yboaron/plexus/tree/poc/external-ipam) (this repo) | Plexus with **external-IPAM support** |
 | **FRR** | upstream image | iBGP route reflector for EVPN, one container outside the clusters |
 | **CoreDNS** | in-cluster, patched | Serves the cross-cluster `clusterset.local` names |
 | **CockroachDB** | upstream image | The workload under test |
 
 ### OVN-Kubernetes with external IPAM
 
-Implements the **client** side of
-**[OKEP-6831 — External IPAM Plugin Support](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/6832)**
-(proposed upstream, not merged). When a primary Layer2 CUDN sets
-`ipam.mode: External`, cluster-manager stops allocating addresses itself and
-calls an HTTP plugin instead.
+Implements the client side of
+**[OKEP-6831 — External IPAM Plugin Support](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/6832)**.
+When a primary Layer2 CUDN sets `ipam.mode: External`, cluster-manager stops
+allocating addresses itself and calls an HTTP plugin instead.
 
-Main changes on the branch (8 commits):
-
-- **API**: `ipam.mode: External` plus `url`/`caBundle` on primary Layer2
-  CUDNs, and plumbing that mode from the CUDN through `NetInfo`.
-- **Client + allocator**: an HTTP client for the OKEP contract
-  (register / allocate / release / list) with backoff that honours
-  `Retry-After`, wired in as a cluster-manager IP allocator.
-- **Restart reconcile**: on startup, list the plugin's allocations for this
-  cluster and release the ones with no live owner. Without this, a pod
-  deleted while cluster-manager was down leaks its address forever — no
-  event will ever arrive to release it.
-- **mTLS**: present a client certificate, reloaded from disk without a
-  restart, and refuse to start if its Common Name disagrees with
-  `--cluster-name`.
-
-Also relevant upstream: **[OKEP-5088 (EVPN)](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/docs/okeps/okep-5088-evpn.md)**
-and **[OKEP-5296 (BGP)](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/docs/okeps/okep-5296-bgp.md)**
-for the EVPN/RouteAdvertisements machinery this demo builds on, and
-**[OKEP-5193 (User Defined Networks)](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/docs/okeps/okep-5193-user-defined-networks.md)**
-for CUDNs themselves.
+The branch also carries two features this demo relies on: **restart
+reconcile**, which releases allocations orphaned while cluster-manager was
+down, and **mTLS**, which lets the plugin identify the calling cluster by
+certificate.
 
 ### atlas-ipam
 
-The **server** side of OKEP-6831: a small HTTP/JSON service holding one flat
-address pool per network and handing out addresses to any cluster that asks.
-The wire contract is pinned to the OKEP's `openapi.yaml`, so the client and
-server are checked against the same frozen spec rather than against each
-other.
+The server side of OKEP-6831: an HTTP/JSON IPAM service that owns one
+address pool per network and hands out addresses to every cluster sharing
+that network.
 
-Two features matter beyond the basic contract:
+Two features beyond the basic contract: **mTLS with certificate-derived
+identity** ([§7](#7-how-a-cluster-proves-who-it-is-mtls)) and **high
+availability** ([§8](#8-how-the-ipam-service-survives-losing-a-replica-ha)).
 
-- **mTLS with certificate-derived identity.** The caller's identity is the
-  Common Name of its client certificate, verified against a client CA during
-  the handshake. It cannot be typed by the caller, and a cluster asking about
-  another cluster's allocations gets a 403. See [§7](#7-how-a-cluster-proves-who-it-is-mtls).
-- **High availability.** PostgreSQL-backed, with two replicas electing a
-  single active writer. This is a correctness requirement rather than an
-  availability nicety — see [§8](#8-how-the-ipam-service-survives-losing-a-replica-ha).
+### Plexus with external IPAM
 
-### Plexus
-
-Watches `AdministrativeNetworkDomain` CRs on the hub and renders, on every
-member cluster: a **Namespace**, a **ClusterUserDefinedNetwork**, a **VTEP**
-(the EVPN endpoint), and **RouteAdvertisements** for subnets that need BGP
-export. It is the thing that turns one intent object into a consistent
-network on N clusters.
+Plexus already turns one `AdministrativeNetworkDomain` into a consistent
+network across many clusters. This branch adds external-IPAM support: when
+the controller is configured with an external IPAM endpoint, the CUDN it
+renders on each cluster carries `ipam.mode: External` pointing at that
+service, instead of letting each cluster allocate its own addresses.
 
 ## 3. Topology
+
+This is the standard Plexus multi-cluster kind environment; the external
+IPAM work does not change it. It is described here because the demo's
+claims only mean something if you know what the clusters and the network
+between them actually are.
 
 ### Clusters
 
@@ -107,11 +84,14 @@ parameters:
 make kind-external-ipam CLUSTERS=3 WORKERS=0
 ```
 
+**This creates 3 clusters, each a single node.** `WORKERS=0` means no
+worker nodes, so each cluster is just its control-plane node, which also
+runs the workload.
+
 - `CLUSTERS` — total clusters, hub + spokes (default 2; the CockroachDB demo
   uses 3, one database node per cluster).
-- `WORKERS` — worker nodes per cluster (default 1). `WORKERS=0` gives
-  single-node clusters, which is what keeps three clusters inside a 16 GB CI
-  runner.
+- `WORKERS` — worker nodes per cluster (default 1). `WORKERS=0` keeps three
+  clusters inside a 16 GB CI runner.
 
 With `CLUSTERS=3`: `plexus-hub`, `plexus-spoke-1`, `plexus-spoke-2`.
 
@@ -138,8 +118,8 @@ and kind↔cluster traffic (for the overlay), which Docker would otherwise
 drop between separate networks.
 
 So: **control plane on the per-cluster networks, data plane on the shared
-bridge.** Pod MTU is set to 1400 to leave room for Geneve encapsulation
-inside the 1500-byte underlay.
+bridge.** Pod MTU is set to 1400 to leave room for encapsulation inside the
+1500-byte underlay.
 
 ### BGP EVPN across clusters
 
@@ -154,14 +134,16 @@ inside the 1500-byte underlay.
                     │  ovnkube   │    │   ovnkube    │    │   ovnkube    │
                     └─────┬──────┘    └───────┬──────┘    └───────┬──────┘
                           └───────────────────┼───────────────────┘
-                              Geneve tunnels over the kind bridge
+                              VXLAN tunnels over the kind bridge
                                  (VTEP = node IP on 172.18.0.0/16)
 ```
 
-**Inside each cluster:** `frr-k8s` (deployed with OVN-K) runs the BGP
-speaker, and `ovnkube` programs the EVPN data plane. Each node opens exactly
-one BGP session, to the route reflector, over `eth0` on its own cluster
-network.
+**Inside each cluster:** `frr-k8s` runs the BGP speaker, and `ovnkube`
+programs the EVPN data plane. frr-k8s is installed separately by the
+environment scripts (upstream `metallb/frr-k8s` plus the OVN-K patches);
+OVN-K drives it by generating `FRRConfiguration` objects from
+`RouteAdvertisements`. Each node opens exactly one BGP session, to the route
+reflector, over `eth0` on its own cluster network.
 
 **Outside the clusters:** a single `plexus-frr` container acts as the **iBGP
 route reflector** (AS 64512) with one interface on each cluster network. A
@@ -169,8 +151,8 @@ reflector is needed because iBGP does not re-advertise routes learned from
 another iBGP peer — without one, every node would need a session with every
 other node.
 
-EVPN Type-2 (MAC/IP) and Type-3 (multicast) routes travel this control plane;
-the pod traffic itself rides Geneve tunnels between node VTEPs on the shared
+The EVPN control plane carries MAC/IP reachability between clusters; the pod
+traffic itself is VXLAN-encapsulated between node VTEPs on the shared
 bridge.
 
 ## 4. Plexus topology
@@ -201,12 +183,10 @@ bridge.
 - **Every cluster is a spoke**, including the hub — the hub renders network
   resources onto itself as well, so it is both. There is nothing special
   about the hub from the data plane's point of view.
-- **atlas runs outside the clusters**, as a container on the kind bridge.
-  That is not an accident of convenience: OVN-K's cluster-manager runs with
-  `hostNetwork` and cannot use cluster DNS, so it has to reach the plugin on
-  the node network. It also matches how the OKEP frames the plugin — an
-  external service that several clusters share, not a workload inside one of
-  them. On OCP it becomes a Deployment + Service (see
+- **atlas runs outside the clusters**, as a container on the kind bridge,
+  reachable from every cluster's nodes. That matches how the OKEP frames the
+  plugin: an external service several clusters share, not a workload inside
+  one of them. On OCP it becomes a Deployment + Service (see
   [§8](#8-how-the-ipam-service-survives-losing-a-replica-ha)).
 
 ## 5. The stretched L2 network
@@ -230,7 +210,10 @@ No `clusterSelector`, so the subnet is stretched to **every** cluster.
 exported outside via BGP.
 
 Plexus renders onto each cluster a namespace `cockroach-vpc-db`, a VTEP, and
-a primary Layer2 CUDN pointing at the external IPAM service:
+a primary Layer2 CUDN. **Because this Plexus controller is configured with
+an external IPAM endpoint**, that CUDN points at the shared service instead
+of leaving each cluster to allocate its own addresses — the AND above says
+nothing about IPAM, it is a property of how the controller was deployed:
 
 ```yaml
 spec:
