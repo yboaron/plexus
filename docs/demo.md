@@ -267,25 +267,56 @@ cross-cluster controller — the standard multi-cluster CockroachDB shape.
 
 ### Multi-cluster discovery (the tweak)
 
-Each node must reach its peers in the *other* clusters by a stable name, but
-cluster DNS stops at the cluster boundary: a pod in `plexus-hub` cannot
-resolve one in `plexus-spoke-1`.
+Each node must reach its peers in the *other* clusters. Three nodes only
+become one database if each can find and talk to the other two.
 
-The stand-in: **give every cluster the same `clusterset.local` zone**, mapping
-each node to its *stretched-subnet* address. A real deployment on three
-clusters looks like this:
+#### What each node needs
 
-| cluster | pod | headless Service | default-network IP | stretched-subnet IP |
-|---|---|---|---|---|
-| `plexus-hub` | `cockroachdb-plexus-hub-0` | `cockroachdb-plexus-hub` | 10.245.0.10 | **10.50.0.3** |
-| `plexus-spoke-1` | `cockroachdb-plexus-spoke-1-0` | `cockroachdb-plexus-spoke-1` | 10.246.0.8 | **10.50.0.4** |
-| `plexus-spoke-2` | `cockroachdb-plexus-spoke-2-0` | `cockroachdb-plexus-spoke-2` | 10.247.0.9 | **10.50.0.5** |
+CockroachDB asks for exactly two things at startup:
 
-Only the last column is usable. The headless Services have no address of their
-own (`clusterIP: None`), and each pod's default-network IP is private to its
-cluster — the `10.50.0.0/16` addresses, handed out by the external IPAM from a
-single pool, are the only ones reachable from all three clusters. So those are
-what go into DNS.
+| flag | meaning |
+|---|---|
+| `--join` | where to look for the cluster. A list of peers; the node contacts them to find the rest. It does not have to be complete or all-alive — one reachable member is enough. |
+| `--advertise-addr` | how peers should reach *me*. The node gossips this value out, and peers then dial exactly it. |
+
+The second one is the one that matters here. A node that advertises an
+address its peers cannot route to will appear to join and then be
+unreachable. So the value must be meaningful **from the other clusters**, not
+just inside its own.
+
+And it must be stable. A pod that restarts may come back on a different
+address, and the peers' view of it must not break — so both values are DNS
+names, never literal IPs.
+
+#### How we deliver it
+
+**The peer list** is rendered into the StatefulSet when the manifest is
+generated (`join_list()` in `contrib/cockroachdb.sh`), passed to the pod as a
+`JOIN_LIST` environment variable and handed to `--join`. Every cluster gets
+the same list of all three names. Each pod builds its *own* name from the
+downward API (`POD_NAME`, `NAMESPACE`) and gives it to `--advertise-addr`.
+Because these are names, the manifest is written once and never rewritten —
+a pod restarting on a new address changes nothing in it.
+
+**Making those names resolve** is the actual work, and the reason this
+section exists. Cluster DNS stops at the cluster boundary: `plexus-hub`'s
+CoreDNS knows nothing about pods in `plexus-spoke-1`. So we **give every
+cluster the same extra `clusterset.local` zone**, listing every node.
+
+Which address goes in? Each pod has two:
+
+| cluster | pod | default-network IP | stretched-subnet IP |
+|---|---|---|---|
+| `plexus-hub` | `cockroachdb-plexus-hub-0` | 10.245.0.10 | **10.50.0.3** |
+| `plexus-spoke-1` | `cockroachdb-plexus-spoke-1-0` | 10.246.0.8 | **10.50.0.4** |
+| `plexus-spoke-2` | `cockroachdb-plexus-spoke-2-0` | 10.247.0.9 | **10.50.0.5** |
+
+The default-network IP is private to its own cluster and is not routable from
+the others. The `10.50.0.0/16` address — handed out by the external IPAM from
+one pool shared by all three clusters, and carried between them by EVPN — is
+the only one that satisfies "reachable from the other clusters". That is what
+goes into DNS. (The headless Services contribute no address at all; they are
+`clusterIP: None`.)
 
 The identical block is appended to each cluster's CoreDNS `Corefile`:
 
@@ -302,20 +333,22 @@ clusterset.local:53 {
 }
 ```
 
-Two kinds of record, one per line pair:
+Each address is registered under two names:
 
-- **One name per node.** Each node starts with `--advertise-addr` set to its
-  own name and a static `--join` list of all three, so a node's identity is a
-  DNS name and survives it coming back with a different address.
-- **One shared name**, `cockroachdb.cockroach-vpc-db.svc.clusterset.local`, on
-  all three addresses. Clients get a single point of contact and the driver
-  iterates the A records; a node that goes down is dropped from the records,
-  so it is simply not offered.
+- **its own name**, used by the peers — this is what `--join` and
+  `--advertise-addr` refer to;
+- **one shared name**, `cockroachdb.cockroach-vpc-db.svc.clusterset.local`,
+  which therefore carries all three addresses. Clients get a single name to
+  connect to and the driver iterates the A records, so it can skip an
+  address that does not answer. The fail test goes further and re-registers
+  the zone with the killed node left out, which is what a real discovery
+  controller would do continuously from endpoint health.
 
-A startup wrapper makes each pod wait until its own name resolves to an
-address it actually owns before launching CockroachDB. That covers both first
-bootstrap (records are written only after the pods have addresses) and
-restart (a pod may come back on a new address).
+One ordering problem is left: the records can only be written *after* the
+pods have addresses, so at first boot a pod starts before its own name
+resolves. A startup wrapper handles it — each pod waits until its own name
+resolves to an address it actually owns before launching CockroachDB. The
+same check covers a restart onto a new address.
 
 > **Name shape.** The shared name follows the Multi-Cluster Services
 > convention, `<svc>.<ns>.svc.clusterset.local`. The per-node name does not:
