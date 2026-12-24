@@ -639,6 +639,178 @@ deploy_ipam_container() {
   echo "External IPAM kind-network IP: ${IPAM_IP}"
 }
 
+# deploy_ipam_ha_stack starts the plugin as a highly available set instead of
+# a single container: PostgreSQL, two server replicas electing a leader, and a
+# load balancer in front.
+#
+# This mirrors how it is deployed on a real cluster, so the same topology is
+# exercised locally:
+#
+#   kind (here)                      Kubernetes / OCP
+#   -------------------------------  -----------------------------
+#   plexus-ipam-db container         PostgreSQL StatefulSet or RDS
+#   plexus-ipam-{a,b} containers     Deployment, replicas: 2
+#   plexus-ipam (haproxy)            Service
+#   haproxy /v1/status check         readinessProbe on /v1/status
+#
+# The load balancer takes the name plexus-ipam -- the name the single
+# container uses -- on purpose. The server certificate, the URL handed to
+# cluster-manager and the mTLS verification all keep working untouched, which
+# is the same trick a Service plays: the stable name belongs to the service,
+# not to any one replica.
+#
+# Routing is leader-aware rather than round-robin. A standby answers 503 to
+# everything including /v1/status, so an HTTP health check against that path
+# marks it down and traffic only ever reaches the leader -- the behaviour a
+# readinessProbe gives on a cluster. The 503 then only covers the gap between
+# a leadership change and the health check noticing.
+deploy_ipam_ha_stack() {
+  local lb="${IPAM_CONTAINER:-plexus-ipam}"
+  local image="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local port="${IPAM_PORT:-9500}"
+  local pg_image="${IPAM_PG_IMAGE:-docker.io/library/postgres:17-alpine}"
+  local db="${lb}-db"
+  local replicas=("${lb}-a" "${lb}-b")
+
+  cleanup_ipam_container
+
+  echo "Starting external IPAM database ${db}..."
+  $OCI_BIN run -d --name "$db" --network kind \
+    -e POSTGRES_USER=atlas -e POSTGRES_PASSWORD=atlas -e POSTGRES_DB=atlas \
+    "$pg_image" >/dev/null
+
+  # The replicas have no retry on their first connection, so wait for the
+  # database to accept one rather than letting them exit.
+  local ready=""
+  local i
+  for i in $(seq 1 60); do
+    if $OCI_BIN exec "$db" pg_isready -U atlas -d atlas >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$ready" ]; then
+    echo "error: external IPAM database did not become ready" >&2
+    $OCI_BIN logs "$db" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  echo "  database ready"
+
+  local dsn="postgres://atlas:atlas@${db}:5432/atlas?sslmode=disable"
+  local lease_ttl="${IPAM_LEASE_TTL:-6s}"
+
+  local replica
+  for replica in "${replicas[@]}"; do
+    local mounts=()
+    local server_args=(
+      -listen=:9500
+      "-health-listen=:${IPAM_HEALTH_PORT:-9501}"
+      -store=postgres
+      "-dsn=${dsn}"
+      -leader-election
+      "-identity=${replica}"
+      "-lease-ttl=${lease_ttl}"
+    )
+    if [ -n "$IPAM_CERT_DIR" ]; then
+      mounts+=(-v "${IPAM_CERT_DIR}:/certs:ro")
+      server_args+=(
+        -auth=mtls
+        -tls-cert=/certs/server.crt
+        -tls-key=/certs/server.key
+        -tls-client-ca=/certs/ca.crt
+      )
+    else
+      server_args+=(-auth=none)
+    fi
+    $OCI_BIN run -d --name "$replica" --network kind \
+      "${mounts[@]}" "$image" "${server_args[@]}" >/dev/null
+    echo "  started replica ${replica}"
+  done
+
+  deploy_ipam_lb "$lb" "$port" "${replicas[@]}"
+
+  local ip=""
+  for i in $(seq 1 30); do
+    ip=$($OCI_BIN inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$lb" 2>/dev/null || true)
+    [ -n "$ip" ] && break
+    sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "error: external IPAM load balancer has no kind-network IP" >&2
+    $OCI_BIN logs "$lb" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  IPAM_IP="$ip"
+  echo "External IPAM (HA) kind-network IP: ${IPAM_IP}"
+
+  # Nothing is reachable until a replica has won the lease and the health
+  # check has seen it: until then the load balancer has no live backend.
+  # wait_for_ipam already tests exactly that, since a standby's /v1/status is
+  # a 503 and curl -f treats it as a failure.
+  wait_for_ipam
+}
+
+# deploy_ipam_lb runs the haproxy that stands in for a Service.
+deploy_ipam_lb() {
+  local lb=$1 port=$2
+  shift 2
+  local replicas=("$@")
+  local conf_dir="${IPAM_LB_CONF_DIR:-/tmp/plexus-ipam-lb}"
+
+  rm -rf "$conf_dir"
+  mkdir -p "$conf_dir"
+
+  # TCP mode, not HTTP: with mTLS the TLS session has to reach the replica
+  # intact or the client certificate -- the caller's whole identity -- would
+  # terminate here and be lost. A Kubernetes Service passes through the same
+  # way.
+  #
+  # The health check goes to the plaintext health port rather than to the
+  # API, for the same reason kubelet does: a check against the mTLS API
+  # would need a client certificate of its own, and would fail the handshake
+  # for the leader just as surely as for a standby. /readyz reports
+  # leadership and needs no credentials.
+  local check_port="${IPAM_HEALTH_PORT:-9501}"
+
+  {
+    echo "global"
+    echo "  log stdout format raw local0"
+    echo ""
+    echo "defaults"
+    echo "  mode tcp"
+    echo "  log global"
+    echo "  timeout connect 5s"
+    echo "  timeout client 120s"
+    echo "  timeout server 120s"
+    echo ""
+    echo "frontend ipam"
+    echo "  bind *:9500"
+    echo "  default_backend ipam_replicas"
+    echo ""
+    echo "backend ipam_replicas"
+    # The leader-aware part: /readyz is 200 only on the replica holding the
+    # lease, so only that one is ever a live backend. This is the job a
+    # readinessProbe would do, except that a Deployment cannot gate
+    # readiness on leadership without stalling its own rollouts -- so on
+    # Kubernetes this falls to the client retrying the standby's 503
+    # instead. See deploy/ha/deployment.yaml in the atlas repo.
+    echo "  option httpchk GET /readyz"
+    echo "  http-check expect status 200"
+    local replica
+    for replica in "${replicas[@]}"; do
+      echo "  server ${replica} ${replica}:9500 check port ${check_port} inter 1s fall 2 rise 1"
+    done
+  } > "${conf_dir}/haproxy.cfg"
+
+  echo "Starting external IPAM load balancer ${lb}..."
+  $OCI_BIN run -d --name "$lb" --network kind \
+    -p "127.0.0.1:${port}:9500" \
+    -v "${conf_dir}:/conf:ro" \
+    "${IPAM_LB_IMAGE:-docker.io/library/haproxy:2.9-alpine}" \
+    -f /conf/haproxy.cfg >/dev/null
+}
+
 # ipam_curl runs curl against the plugin's published port, adding the client
 # credentials when mTLS is on. The hub's certificate is used for probes: with
 # mTLS every request needs some identity, and /v1/status accepts any valid one.
@@ -671,16 +843,39 @@ wait_for_ipam() {
     sleep 1
   done
   echo "error: external IPAM did not become ready" >&2
-  $OCI_BIN logs "${IPAM_CONTAINER:-plexus-ipam}" 2>&1 | tail -20 || true
+  local container
+  for container in $(ipam_containers); do
+    echo "--- ${container} ---" >&2
+    $OCI_BIN logs "$container" 2>&1 | tail -20 >&2 || true
+  done
   exit 1
 }
 
+# cleanup_ipam_container removes every container the plugin may be running
+# as, single or HA. It covers both so that switching a running environment
+# between the two modes does not leave the other mode's containers behind,
+# holding the name or the published port.
 cleanup_ipam_container() {
-  local container="${IPAM_CONTAINER:-plexus-ipam}"
-  if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
-    echo "Removing external IPAM container ${container}..."
-    $OCI_BIN rm -f "$container" >/dev/null 2>&1 || true
-  fi
+  local base="${IPAM_CONTAINER:-plexus-ipam}"
+  local container
+  for container in "$base" "${base}-a" "${base}-b" "${base}-db"; do
+    if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
+      echo "Removing external IPAM container ${container}..."
+      $OCI_BIN rm -f "$container" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# ipam_containers prints the names of the running plugin containers, so
+# callers that dump logs do not have to know which mode is in use.
+ipam_containers() {
+  local base="${IPAM_CONTAINER:-plexus-ipam}"
+  local container
+  for container in "$base" "${base}-a" "${base}-b" "${base}-db"; do
+    if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
+      echo "$container"
+    fi
+  done
 }
 
 deploy_plexus_controller() {

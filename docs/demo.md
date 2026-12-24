@@ -104,6 +104,56 @@ Client → cockroachdb.cockroach-vpc-db.svc.clusterset.local:26257  (ONE name)
   → writes never stop, even during a node failure
 ```
 
+## How the plugin survives losing a replica (HA)
+
+The plugin is **not stateless**. Its allocator keeps the free-address set in
+memory, rebuilt by replaying the store at startup, and allocates under a
+process-local lock. Two replicas serving at once would each hand out the
+"next free" address from their own copy of that set. So running more than
+one is a correctness problem before it is an availability one, and leader
+election is what makes it safe rather than what makes it faster.
+
+```
+          ┌───────────────┐  HTTP check on /v1/status (200 = holds the lease)
+client →  │ load balancer │──────────────┬──────────────────┐
+          └───────────────┘              ▼                  ▼
+            (plexus-ipam)        plexus-ipam-a        plexus-ipam-b
+                                 LEADER: serves       STANDBY: 503 + Retry-After
+                                        │                   │
+                                        └─────────┬─────────┘
+                                                  ▼
+                                          plexus-ipam-db
+                                   allocations + the leader lease
+```
+
+A standby answers **503 to everything, including `/v1/status`**. That is
+deliberate: it makes the health check leader-aware, so traffic only ever
+reaches the live replica, and the 503 is then just the backstop covering the
+gap between a leadership change and the check noticing. The OKEP contract
+already requires clients to retry a 503 with `Retry-After`, so a failover
+looks to cluster-manager like one slow patch.
+
+The lease lives in the database, not in a Kubernetes `Lease`: the database
+is already a hard dependency, so this adds none, and it keeps the plugin
+deployable outside Kubernetes — which the OKEP treats it as.
+
+This is the same shape the plugin takes on a real cluster:
+
+| kind (here) | Kubernetes / OCP |
+|---|---|
+| `plexus-ipam-db` container | PostgreSQL StatefulSet (or a managed instance) |
+| `plexus-ipam-{a,b}` containers | `Deployment`, `replicas: 2` |
+| `plexus-ipam` (haproxy) | `Service` |
+| haproxy check on `/v1/status` | `readinessProbe` on `/v1/status` |
+
+The load balancer deliberately takes the name the single container uses, so
+the server certificate, the URL handed to cluster-manager and the mTLS tests
+are all unchanged — the same trick a `Service` plays, where the stable name
+belongs to the service rather than to any one replica. haproxy runs in TCP
+mode so the TLS session reaches the replica intact; terminating it at the
+load balancer would discard the client certificate, which is the caller's
+entire identity.
+
 ## How to run
 
 ```bash
@@ -111,6 +161,21 @@ make kind-external-ipam CLUSTERS=3 WORKERS=0   # ~25 min (bring up everything)
 make kind-cockroachdb                           # ~5 min  (deploy DB, run tests)
 make kind-restart-reconcile                     # ~3 min  (orphan release)
 make kind-ipam-mtls                             # ~1 min  (identity enforcement)
+```
+
+The HA stack needs no clusters at all, so it stands alone and takes about
+two minutes:
+
+```bash
+contrib/ipam-ha-standalone.sh    # build, bring up PG + 2 replicas + LB, verify
+```
+
+To run the whole demo *on* the HA stack instead of the single container,
+swap the bring-up and add the failover check:
+
+```bash
+make kind-external-ipam-ha CLUSTERS=3 WORKERS=0
+make kind-ipam-ha                               # ~1 min  (failover)
 ```
 
 The environment uses mTLS by default; `--no-ipam-mtls` on
@@ -153,6 +218,21 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 - An untouched pod keeps the same address → **the reconcile is selective,
   not a wipe**
 
+**HA failover** (`verify-ipam-ha.sh`) — one writer, and a takeover that
+keeps its state:
+- Exactly one replica answers 200; the other answers **503 with
+  `Retry-After`** → single writer, and a refusal clients know to retry
+- SIGKILL the leader (a crash cannot release a lease, so this is the slow
+  expiry path) → the standby takes over within the lease TTL
+- The dead leader's allocation is still there → **no data loss**
+- A fresh allocation gets a **different** address → the new leader rebuilt
+  its allocator from the store rather than starting from an empty one.
+  This is the check that matters: a takeover that "works" on an empty
+  allocator would hand the same address to two workloads, and nothing
+  earlier in the test would notice
+- The service address answers 200 with the original leader gone → callers
+  never learn which replica is live
+
 **Fail test** (`cockroachdb.sh fail-test`):
 - Kill a node → write during the outage succeeds → **Raft quorum holds (2/3)**
 - Dead node's IP drops from the virtual name → **DNS follows fleet health**
@@ -172,12 +252,17 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 | Virtual service name for clients | One hostname; driver-level connect-time failover; no client-side logic |
 | Health-aware DNS registration | Dead node's IP must stop being served or clients keep hitting it |
 | Single RR, iBGP, one session per node | iBGP split-horizon requires a reflector; control plane separated from data plane |
+| Leader election for the IPAM plugin | Its allocator is in-memory, so a second writer hands out addresses the first already gave away — election is correctness, not availability |
+| The lease in PostgreSQL, not a Kubernetes `Lease` | The database is already required, so this adds no dependency and no client-go, and the plugin stays deployable outside Kubernetes |
+| A standby 503s `/v1/status` too | Makes an ordinary HTTP health check leader-aware, so a `Service`/LB routes only to the live replica |
+| LB in TCP mode, not HTTP | Terminating TLS at the load balancer would discard the client certificate, which is the caller's whole identity |
 
 ## Open items
 
 See [external-ipam-poc-open-questions.md](external-ipam-poc-open-questions.md)
 for the full list — notably service-based discovery (blocked on upstream
-PR #6794), atlas HA, and the OCP deployment model.
+PR #6794), certificate issuance (who signs the client certificates, and the
+shared-CA impersonation trap), and the OCP deployment model.
 
 ## Repository layout
 

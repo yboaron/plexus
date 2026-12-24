@@ -39,6 +39,61 @@ permissions:
   packages: read
 
 jobs:
+  # The IPAM plugin's HA story needs no kind clusters: it is PostgreSQL, two
+  # server replicas electing a leader, and a load balancer, all containers on
+  # the kind Docker network. Running it as its own job keeps it a couple of
+  # minutes rather than tacking it onto the hour-long demo, and keeps a
+  # failover test -- which deliberately kills a process -- from disturbing
+  # the environment the CockroachDB demo is running on.
+  ipam-ha:
+    name: External IPAM high availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout plexus
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clone atlas-ipam (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.atlas-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ inputs.atlas-ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "atlas-ipam @ ${{ inputs.atlas-ref }}:"
+          git -C "$dir" log --oneline -1
+
+      - name: Build the IPAM server image
+        run: |
+          docker build -t localhost/atlas-ipam:ext-ipam "${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+
+      - name: Run the HA stack and verify failover
+        run: |
+          set -o pipefail
+          # The deploy functions put everything on the kind network, which
+          # normally exists because a cluster made it. There is no cluster
+          # here, so create it.
+          docker network inspect kind >/dev/null 2>&1 || docker network create kind
+          OCI_BIN=docker IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
+            contrib/ipam-ha-standalone.sh 2>&1 | tee ipam-ha.log
+
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: |
+          docker ps -a || true
+          for c in plexus-ipam plexus-ipam-a plexus-ipam-b plexus-ipam-db; do
+            echo "=== $c ==="
+            docker logs "$c" 2>&1 | tail -40 || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ipam-ha-logs
+          path: ipam-ha.log
+          if-no-files-found: ignore
+
   demo:
     name: Bring up the environment and run the demo
     runs-on: ubuntu-latest

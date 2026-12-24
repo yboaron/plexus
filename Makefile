@@ -202,3 +202,19 @@ kind-restart-reconcile: ## Verify orphaned external-IPAM allocations are release
 .PHONY: kind-ipam-mtls
 kind-ipam-mtls: ## Verify the external IPAM plugin authenticates callers by certificate
 	contrib/verify-ipam-mtls.sh --spokes $$(($(CLUSTERS)-1))
+
+.PHONY: kind-external-ipam-ha
+kind-external-ipam-ha: ## Same as kind-external-ipam, but run the IPAM plugin highly available
+	OCI_BIN=$(OCI_BIN) \
+	OVN_KUBERNETES_PATH=$(EXTERNAL_IPAM_OVN_KUBERNETES_PATH) \
+	ATLAS_IPAM_PATH=$(ATLAS_IPAM_PATH) \
+	OVN_IMAGE_NAME=localhost/ovn-daemonset-fedora:ext-ipam \
+	PLEXUS_IMAGE_NAME=localhost/plexus-controller:ext-ipam \
+	IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS) \
+	  --external-ipam --ipam-ha \
+	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
+
+.PHONY: kind-ipam-ha
+kind-ipam-ha: ## Verify the external IPAM plugin keeps serving, and keeps its state, when a replica dies
+	OCI_BIN=$(OCI_BIN) contrib/verify-ipam-ha.sh

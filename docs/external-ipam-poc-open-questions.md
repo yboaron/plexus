@@ -142,13 +142,54 @@ CA still fails; and, longer term, moving the identity to a SAN URI, since
 X.509 name constraints apply to SANs and not to the Common Name. Raised
 upstream as comment 7 on PR #6832.
 
-### 8. atlas HA and storage
+### 8. atlas HA and storage — RESOLVED
 
 **Q:** Production topology for the IPAM service itself.
-**Context:** PoC: single replica + SQLite. KEP target: 2+ stateless
-replicas, dedicated etcd quorum, leader election, quorum-write before 201.
-**Direction:** etcd-backed store behind the existing `Store` interface;
-etcd in-cluster or standalone; DR = etcd snapshots.
+**Context:** PoC was a single replica + SQLite. The KEP describes the target
+as "2+ **stateless** replicas", and that word turned out to be the thing to
+correct: the service is not stateless. Its allocator holds the free-address
+set in memory, rebuilt by replaying the store at startup, and allocates
+under a process-local lock. Two replicas serving concurrently would each
+hand out the next free address from their own copy. The unique
+`(network, ip)` constraint would reject the second write, but the loser's
+in-memory state is then wrong. So **leader election is a correctness
+requirement, not an availability feature** — worth saying explicitly in the
+OKEP, since "stateless replicas" invites an implementation that is not safe.
+
+**Resolution:** PostgreSQL store behind the existing `Store` interface, plus
+a lease row in that same database electing one active replica.
+- A shared `dialect` layer keeps SQLite and PostgreSQL one implementation,
+  so a fix cannot land in only one.
+- The lease is a DB row rather than a Kubernetes `Lease`: the database is
+  already a hard dependency so this adds none, it avoids client-go, and it
+  keeps the plugin deployable outside Kubernetes as the OKEP assumes.
+- A replica that cannot renew **steps down** rather than retrying. Serving
+  writes while unable to prove it holds the lease is the one outcome that
+  breaks the single-writer guarantee.
+- A new leader builds a **fresh** allocator. `Service.rebuild()` is not
+  idempotent — replaying the store onto an allocator that already holds
+  those addresses fails — and this is the path a replica that led before
+  takes on re-acquiring.
+- A standby answers 503 + `Retry-After` to everything including
+  `/v1/status`, which makes an ordinary health check leader-aware, so a
+  `Service` routes only to the live replica.
+
+**Verified:** `contrib/verify-ipam-ha.sh` against PostgreSQL + two replicas
++ a load balancer; `contrib/ipam-ha-standalone.sh` runs it without a
+cluster. Failover after SIGKILL completes within the lease TTL with no lost
+allocations, and the new leader's allocator is rebuilt (it does not re-hand
+out an address already in use).
+
+**Worth noting on the way:** concurrent `CREATE TABLE IF NOT EXISTS` from
+two replicas starting together is **not** safe in PostgreSQL — the
+existence check and the catalogue insert are separate steps, so the loser
+dies on a duplicate key in `pg_type_typname_nsp_index`. This is exactly
+what a `Deployment` rollout does, and it crash-looped a replica until a
+schema advisory lock was added. Any other service adopting the "each
+replica applies the schema at startup" pattern has the same bug.
+
+**Still open:** etcd instead of PostgreSQL if the KEP settles on a dedicated
+quorum; DR (PostgreSQL backups vs etcd snapshots).
 **Resolve in:** atlas-ipam-dev repo.
 
 ### 9. Orphan reclamation for decommissioned clusters

@@ -22,6 +22,10 @@
 #   --skip-build         Reuse existing OVN image
 #   --force-build        Rebuild OVN image even if it exists
 #   --external-ipam      Deploy the external IPAM server and wire OVN-K/Plexus to it
+#   --no-ipam-mtls       Run the IPAM server without mTLS (plaintext, auth disabled)
+#   --ipam-ha            Run the IPAM server highly available: PostgreSQL, two
+#                        replicas electing a leader, and a load balancer in
+#                        front, matching how it is deployed on a real cluster
 #   --ipam-path PATH     External IPAM repo (default: ../atlas-ipam-dev)
 #   --ipam-image IMAGE   External IPAM image (default: localhost/atlas-ipam:dev)
 #   --and NAME           AND to create in external-IPAM mode (default: cockroach-vpc)
@@ -103,6 +107,11 @@ EXTERNAL_IPAM=false
 # mTLS is the default whenever external IPAM is on: the header authenticator
 # lets anyone who can reach the plugin claim any cluster's identity.
 EXTERNAL_IPAM_MTLS=true
+# Off by default: the single SQLite container is quicker to start and is all
+# the CockroachDB demo needs. Turning it on swaps in the topology a real
+# cluster uses -- PostgreSQL, two replicas electing a leader, and a load
+# balancer -- without changing anything downstream of it.
+EXTERNAL_IPAM_HA=false
 ATLAS_IPAM_PATH="${ATLAS_IPAM_PATH:-${PLEXUS_DIR}/../atlas-ipam-dev}"
 IPAM_IMAGE="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
 IPAM_CONTAINER="${IPAM_CONTAINER:-plexus-ipam}"
@@ -123,6 +132,7 @@ while [[ $# -gt 0 ]]; do
     --force-build)  FORCE_BUILD=true; shift ;;
     --external-ipam) EXTERNAL_IPAM=true; shift ;;
     --no-ipam-mtls) EXTERNAL_IPAM_MTLS=false; shift ;;
+    --ipam-ha)      EXTERNAL_IPAM_HA=true; shift ;;
     --ipam-path)    ATLAS_IPAM_PATH="$2"; shift 2 ;;
     --ipam-image)   IPAM_IMAGE="$2"; shift 2 ;;
     --and)          EXTERNAL_IPAM_AND="$2"; shift 2 ;;
@@ -431,8 +441,16 @@ if [ "$EXTERNAL_IPAM" = true ]; then
     mapfile -t ipam_cert_clusters < <(all_cluster_names)
     generate_ipam_certs "${ipam_cert_clusters[@]}"
   fi
-  deploy_ipam_container
-  wait_for_ipam
+  if [ "$EXTERNAL_IPAM_HA" = true ]; then
+    # PostgreSQL + two replicas + a load balancer, standing in for the
+    # Deployment and Service a real cluster would use. The load balancer
+    # answers to the same name and port as the single container, so
+    # everything downstream is unchanged.
+    deploy_ipam_ha_stack
+  else
+    deploy_ipam_container
+    wait_for_ipam
+  fi
   # OVN-K's cluster-manager is hostNetwork and cannot use cluster DNS, so it
   # reaches the plugin over the kind network. With mTLS the address has to be
   # the name the server certificate was issued for; kind nodes are containers
@@ -530,5 +548,9 @@ if [ "$EXTERNAL_IPAM" = true ]; then
   echo "  Verify: contrib/verify-external-ipam.sh --hub ${HUB_NAME} --spokes ${SPOKE_COUNT} --and ${EXTERNAL_IPAM_AND} --subnet ${EXTERNAL_IPAM_SUBNET}"
   if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
     echo "  mTLS:   certificates in ${IPAM_CERT_DIR}; contrib/verify-ipam-mtls.sh --spokes ${SPOKE_COUNT}"
+  fi
+  if [ "$EXTERNAL_IPAM_HA" = true ]; then
+    echo "  HA:     ${IPAM_CONTAINER}-{a,b} behind ${IPAM_CONTAINER}, state in ${IPAM_CONTAINER}-db"
+    echo "          contrib/verify-ipam-ha.sh"
   fi
 fi
