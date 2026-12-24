@@ -103,4 +103,4 @@ tool (
 // the feature lands in an upstream release. To hack on a local OVN-K checkout
 // instead, override it with:
 //   go mod edit -replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller=../ovn-kubernetes-ext-ipam/go-controller
-replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => github.com/yboaron/ovn-kubernetes/go-controller v0.0.0-20261223125242-e6628d1fcdd4
+replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller => github.com/yboaron/ovn-kubernetes/go-controller v0.0.0-20261223150653-1b14f694907f
