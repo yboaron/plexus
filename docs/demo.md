@@ -267,39 +267,68 @@ cross-cluster controller — the standard multi-cluster CockroachDB shape.
 
 ### Multi-cluster discovery (the tweak)
 
-Each database node has to know its peers in the *other* clusters, and
-CockroachDB wants stable names, not IPs. A pod in `plexus-hub` cannot
-normally resolve a pod in `plexus-spoke-1`: cluster DNS stops at the cluster
-boundary.
+Each node must reach its peers in the *other* clusters by a stable name, but
+cluster DNS stops at the cluster boundary: a pod in `plexus-hub` cannot
+resolve one in `plexus-spoke-1`.
 
-The stand-in: **patch each cluster's CoreDNS with a `clusterset.local`
-zone** mapping the Kubernetes Multi-Cluster Services names
+The stand-in: **give every cluster the same `clusterset.local` zone**, mapping
+each node to its *stretched-subnet* address. A real deployment on three
+clusters looks like this:
+
+| cluster | pod | headless Service | default-network IP | stretched-subnet IP |
+|---|---|---|---|---|
+| `plexus-hub` | `cockroachdb-plexus-hub-0` | `cockroachdb-plexus-hub` | 10.245.0.10 | **10.50.0.3** |
+| `plexus-spoke-1` | `cockroachdb-plexus-spoke-1-0` | `cockroachdb-plexus-spoke-1` | 10.246.0.8 | **10.50.0.4** |
+| `plexus-spoke-2` | `cockroachdb-plexus-spoke-2-0` | `cockroachdb-plexus-spoke-2` | 10.247.0.9 | **10.50.0.5** |
+
+Only the last column is usable. The headless Services have no address of their
+own (`clusterIP: None`), and each pod's default-network IP is private to its
+cluster — the `10.50.0.0/16` addresses, handed out by the external IPAM from a
+single pool, are the only ones reachable from all three clusters. So those are
+what go into DNS.
+
+The identical block is appended to each cluster's CoreDNS `Corefile`:
 
 ```
-<pod>.<service>.<namespace>.svc.clusterset.local
+clusterset.local:53 {
+    hosts {
+        10.50.0.3 cockroachdb-plexus-hub-0.cockroachdb-plexus-hub.cockroach-vpc-db.svc.clusterset.local
+        10.50.0.3 cockroachdb.cockroach-vpc-db.svc.clusterset.local
+        10.50.0.4 cockroachdb-plexus-spoke-1-0.cockroachdb-plexus-spoke-1.cockroach-vpc-db.svc.clusterset.local
+        10.50.0.4 cockroachdb.cockroach-vpc-db.svc.clusterset.local
+        10.50.0.5 cockroachdb-plexus-spoke-2-0.cockroachdb-plexus-spoke-2.cockroach-vpc-db.svc.clusterset.local
+        10.50.0.5 cockroachdb.cockroach-vpc-db.svc.clusterset.local
+    }
+}
 ```
 
-to the pods' stretched-subnet addresses. Every cluster gets the same records,
-so every pod can resolve every peer by a stable name. Nodes then start with a
-static `--join` list of those names and `--advertise-addr` set to their own,
-so identity is a DNS name rather than an address and survives a pod getting a
-different one.
+Two kinds of record, one per line pair:
+
+- **One name per node.** Each node starts with `--advertise-addr` set to its
+  own name and a static `--join` list of all three, so a node's identity is a
+  DNS name and survives it coming back with a different address.
+- **One shared name**, `cockroachdb.cockroach-vpc-db.svc.clusterset.local`, on
+  all three addresses. Clients get a single point of contact and the driver
+  iterates the A records; a node that goes down is dropped from the records,
+  so it is simply not offered.
 
 A startup wrapper makes each pod wait until its own name resolves to an
-address it actually owns before starting CockroachDB — which covers both
-first bootstrap (records are written after pods get addresses) and restart
-(records are re-registered after a new address).
+address it actually owns before launching CockroachDB. That covers both first
+bootstrap (records are written only after the pods have addresses) and
+restart (a pod may come back on a new address).
 
-Clients get **one** name, `cockroachdb.cockroach-vpc-db.svc.clusterset.local`,
-which resolves to all healthy nodes; the driver iterates the A records and
-skips dead ones.
+> **Name shape.** The shared name follows the Multi-Cluster Services
+> convention, `<svc>.<ns>.svc.clusterset.local`. The per-node name does not:
+> MCS addresses an individual headless pod as
+> `<pod>.<clusterid>.<svc>.<ns>.svc.clusterset.local`, whereas here the
+> cluster is folded into the Service name instead.
 
-> This is explicitly a stand-in for a multi-cluster service-discovery
-> controller. It is the one piece that is *not* production shape: on OCP the
-> cluster DNS is operator-managed and manual edits are reverted, so the
+> **This is a stand-in** for a multi-cluster service-discovery controller, and
+> the one piece that is *not* production shape: on OCP the cluster DNS is
+> operator-managed and manual edits are reverted. The
 > `register_dns`/`unregister_dns` functions in `contrib/cockroachdb.sh` are
-> the seam to replace (external DNS, a dedicated CoreDNS, or a future Plexus
-> DNS controller). Everything else is distribution-agnostic. Upstream
+> the seam to replace — external DNS, a dedicated CoreDNS, or a future Plexus
+> DNS controller. Everything else is distribution-agnostic. Upstream
 > service-based discovery is blocked on PR #6794.
 
 ## 7. How a cluster proves who it is (mTLS)
