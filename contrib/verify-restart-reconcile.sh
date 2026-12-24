@@ -62,6 +62,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# When the environment was brought up with mTLS the plugin will not answer
+# without a client certificate, so reuse the ones the kind scripts generated.
+# This test speaks as the hub, which is also the cluster it acts on.
+CERT_DIR="${IPAM_CERT_DIR:-/tmp/plexus-ipam-certs}"
+curl_args=()
+if [ -f "${CERT_DIR}/ca.crt" ] && [ -f "${CERT_DIR}/${HUB_NAME}.crt" ]; then
+  curl_args=(
+    --cacert "${CERT_DIR}/ca.crt"
+    --cert "${CERT_DIR}/${HUB_NAME}.crt"
+    --key "${CERT_DIR}/${HUB_NAME}.key"
+    --resolve "${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}:127.0.0.1"
+  )
+  : "${IPAM_URL:=https://${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}}"
+  echo "using mTLS client credentials from ${CERT_DIR}"
+fi
+
 if [ -z "$IPAM_URL" ]; then
   # Discover it the same way the kind scripts publish it, so callers that
   # already have the environment up do not have to pass an address.
@@ -108,9 +124,9 @@ list_allocations() {
   local cont="" page
   while :; do
     if [ -n "$cont" ]; then
-      page="$(curl -fsS --get --data-urlencode "continue=${cont}" "$ALLOC_URL")"
+      page="$(curl -fsS "${curl_args[@]}" --get --data-urlencode "continue=${cont}" "$ALLOC_URL")"
     else
-      page="$(curl -fsS "$ALLOC_URL")"
+      page="$(curl -fsS "${curl_args[@]}" "$ALLOC_URL")"
     fi
     echo "$page" | jq -r '.references[]? | "\(.workload_id) \(.ips | join(","))"'
     cont="$(echo "$page" | jq -r '.continue // ""')"

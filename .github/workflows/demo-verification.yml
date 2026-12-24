@@ -175,6 +175,11 @@ jobs:
           set -o pipefail
           make kind-restart-reconcile 2>&1 | tee restart-reconcile.log
 
+      - name: Verify external-IPAM mTLS identity enforcement
+        run: |
+          set -o pipefail
+          make kind-ipam-mtls 2>&1 | tee ipam-mtls.log
+
       - name: Diagnostics (on failure)
         if: failure()
         run: |
@@ -197,4 +202,5 @@ jobs:
             bringup.log
             cockroachdb.log
             restart-reconcile.log
+            ipam-mtls.log
           if-no-files-found: ignore

@@ -198,3 +198,7 @@ kind-cockroachdb: ## Deploy and verify CockroachDB on the stretched subnet (one 
 kind-restart-reconcile: ## Verify orphaned external-IPAM allocations are released on cluster-manager restart
 	OCI_BIN=$(OCI_BIN) contrib/verify-restart-reconcile.sh \
 	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
+
+.PHONY: kind-ipam-mtls
+kind-ipam-mtls: ## Verify the external IPAM plugin authenticates callers by certificate
+	contrib/verify-ipam-mtls.sh --spokes $$(($(CLUSTERS)-1))

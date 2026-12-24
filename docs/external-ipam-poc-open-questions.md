@@ -103,17 +103,44 @@ Server already implements owner-references + co-hold.
 rejection; add e2e with KubeVirt migration as stretch goal.
 **Resolve in:** ovnk branch + OKEP-6831 clarification.
 
-### 7. mTLS on both sides
+### 7. mTLS on both sides — RESOLVED
 
 **Q:** Security model before any real deployment.
-**Context:** PoC runs `-auth=none` (OVN-K client sends no header; contract
-requires cert-derived identity with 403 on `{cluster}` mismatch).
-`--external-ipam-cert-dir` is accepted but unused in v1; atlas has the
-`Authenticator` seam.
-**Direction:** P0 for OCP phase. cert-manager per cluster; atlas
-terminates TLS itself (no edge-only termination); cert rotation without
-restart on both sides. Fully kind-testable.
-**Resolve in:** both repos; OKEP already specifies the model.
+**Answer:** atlas gained `-auth=mtls`, which takes the caller's identity
+from the client certificate's Common Name and serves TLS itself with
+`RequireAndVerifyClientCert` against `-tls-client-ca` (the CA is required,
+not optional: without it any self-signed CN would be believed). OVN-K
+presents the key pair from `--external-ipam-cert-dir`, and refuses to start
+a network whose certificate CN disagrees with `--cluster-name` rather than
+403 on every allocation. Both sides re-read the files on change, so an
+issuer can rotate without a restart; a failed reload keeps the last good
+certificate, because issuers write cert and key non-atomically.
+**Verified by:** `contrib/verify-ipam-mtls.sh` — a valid certificate is
+accepted, no certificate and an untrusted-CA certificate bearing a real
+cluster's CN are both refused at the handshake, and a genuine certificate
+used against another cluster's path gets 403.
+**Still deployment-specific:** who issues the certificates on OCP, and
+how the CN is sourced (see question 4).
+
+The issuance model is not a detail. A CA shared with the clusters it
+issues for defeats the isolation: any cluster holding the key can mint a
+certificate bearing another cluster's CN, and the plugin — which verifies
+the chain and reads the CN — will accept it. Per-cluster CAs that the
+plugin all trusts have the same hole. So the client CA must stay somewhere
+the clusters cannot reach, and each cluster must receive only its own leaf.
+
+For Plexus that falls out naturally: the controller already runs on the hub
+holding credentials for every spoke, so the hub can issue centrally (via
+cert-manager) and mirror each leaf Secret into its spoke, renewals
+included. The kind PKI is built the same way deliberately — one CA on the
+host, one leaf per cluster — so it rehearses the OCP model rather than
+shortcutting it.
+
+**Follow-ups worth doing before OCP:** an identity allowlist on atlas
+(`-auth-mtls-allowed-clusters`), so a mis-issued certificate from a trusted
+CA still fails; and, longer term, moving the identity to a SAN URI, since
+X.509 name constraints apply to SANs and not to the Common Name. Raised
+upstream as comment 7 on PR #6832.
 
 ### 8. atlas HA and storage
 

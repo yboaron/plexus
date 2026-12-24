@@ -200,6 +200,15 @@ helm_install_ovnk() {
       --set global.externalIPAM.enabled=true
       --set global.externalIPAM.clusterName="${name}"
     )
+    if [ -n "$IPAM_CERT_DIR" ]; then
+      # The Secret must exist before cluster-manager starts: it refuses to
+      # start a network whose certificate CN disagrees with clusterName,
+      # and a missing certificate is the same failure.
+      install_ipam_client_cert "$name" "$kubeconfig"
+      external_ipam_args+=(
+        --set global.externalIPAM.certSecretName="${IPAM_CLIENT_CERT_SECRET:-external-ipam-client-cert}"
+      )
+    fi
   fi
 
   KUBECONFIG="$kubeconfig" helm upgrade --install ovn-kubernetes "$helm_chart" \
@@ -498,11 +507,88 @@ build_ipam_image() {
   IPAM_IMAGE="$image_name"
 }
 
+# generate_ipam_certs builds a throwaway PKI for the external IPAM plugin:
+# one CA, a server certificate for the plugin, and one client certificate per
+# cluster whose Common Name is that cluster's name.
+#
+# The CN is not cosmetic. The plugin takes the caller's identity from it and
+# rejects a {cluster} path value that disagrees, and cluster-manager refuses to
+# start a network whose --cluster-name does not match its own certificate. So
+# "one cert per cluster, CN = cluster name" is the whole provisioning rule.
+#
+# The server certificate is issued for the DNS name plexus-ipam rather than an
+# IP: the container's address is not known until it starts, but the
+# certificate has to exist before that. Kind nodes are themselves containers on
+# the kind network, so Docker's embedded DNS resolves the name for them.
+#
+# One CA signs both sides here for brevity. A real deployment would more
+# likely have a server CA and a client CA, which the two flags already allow.
+IPAM_CERT_DIR=""
+IPAM_CA_PEM=""
+generate_ipam_certs() {
+  local clusters=("$@")
+  local dir="${IPAM_CERT_DIR_OVERRIDE:-/tmp/plexus-ipam-certs}"
+  local dns="${IPAM_CONTAINER:-plexus-ipam}"
+
+  rm -rf "$dir"
+  mkdir -p "$dir"
+
+  echo "Generating external IPAM certificates in ${dir}..."
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    -keyout "${dir}/ca.key" -out "${dir}/ca.crt" \
+    -subj "/CN=plexus-ipam-ca" >/dev/null 2>&1
+
+  # Server certificate. subjectAltName is what clients actually verify;
+  # the CN is ignored for that purpose by any modern TLS stack.
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "${dir}/server.key" -out "${dir}/server.csr" \
+    -subj "/CN=${dns}" >/dev/null 2>&1
+  openssl x509 -req -in "${dir}/server.csr" \
+    -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" -CAcreateserial \
+    -out "${dir}/server.crt" -days 3650 \
+    -extfile <(printf 'subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' "$dns") \
+    >/dev/null 2>&1
+
+  local cluster
+  for cluster in "${clusters[@]}"; do
+    openssl req -newkey rsa:2048 -nodes \
+      -keyout "${dir}/${cluster}.key" -out "${dir}/${cluster}.csr" \
+      -subj "/CN=${cluster}" >/dev/null 2>&1
+    openssl x509 -req -in "${dir}/${cluster}.csr" \
+      -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" -CAcreateserial \
+      -out "${dir}/${cluster}.crt" -days 3650 \
+      -extfile <(printf 'extendedKeyUsage=clientAuth\n') \
+      >/dev/null 2>&1
+    echo "  client certificate for ${cluster} (CN=${cluster})"
+  done
+
+  # The server runs as nonroot and reads these from a bind mount.
+  chmod 0644 "${dir}"/*.crt "${dir}"/*.key
+  IPAM_CERT_DIR="$dir"
+  IPAM_CA_PEM="$(cat "${dir}/ca.crt")"
+}
+
+# install_ipam_client_cert creates the Secret cluster-manager mounts.
+install_ipam_client_cert() {
+  local cluster=$1 kubeconfig=$2
+  local secret="${IPAM_CLIENT_CERT_SECRET:-external-ipam-client-cert}"
+
+  KUBECONFIG="$kubeconfig" kubectl create namespace ovn-kubernetes \
+    --dry-run=client -o yaml | KUBECONFIG="$kubeconfig" kubectl apply -f - >/dev/null
+  KUBECONFIG="$kubeconfig" kubectl -n ovn-kubernetes create secret tls "$secret" \
+    --cert="${IPAM_CERT_DIR}/${cluster}.crt" \
+    --key="${IPAM_CERT_DIR}/${cluster}.key" \
+    --dry-run=client -o yaml | KUBECONFIG="$kubeconfig" kubectl apply -f - >/dev/null
+  echo "  installed client certificate secret ${secret} in ${cluster}"
+}
+
 # deploy_ipam_container starts the external IPAM server on the shared kind
 # Docker network. OVN-K's cluster-manager runs with hostNetwork and cannot use
-# cluster DNS, so the server is reached via its kind-network IP (same pattern as
-# plexus-frr). It runs with auth disabled for the PoC: the OVN-K client does not
-# send the dev header in v1.
+# cluster DNS, so the server is reached over the kind network (same pattern as
+# plexus-frr). With certificates generated it runs with -auth=mtls and takes
+# each caller's identity from the client certificate; without them it falls
+# back to -auth=none for a plaintext PoC run.
 IPAM_IP=""
 deploy_ipam_container() {
   local container="${IPAM_CONTAINER:-plexus-ipam}"
@@ -515,11 +601,26 @@ deploy_ipam_container() {
   # The server image runs as nonroot; keep the PoC bind mount writable.
   chmod 0777 "$data_dir" 2>/dev/null || true
 
-  echo "Starting external IPAM container ${container} on the kind network..."
+  local mounts=(-v "${data_dir}:/data")
+  local server_args=(-listen=:9500 -db=/data/ipam.db)
+  if [ -n "$IPAM_CERT_DIR" ]; then
+    mounts+=(-v "${IPAM_CERT_DIR}:/certs:ro")
+    server_args+=(
+      -auth=mtls
+      -tls-cert=/certs/server.crt
+      -tls-key=/certs/server.key
+      -tls-client-ca=/certs/ca.crt
+    )
+    echo "Starting external IPAM container ${container} with mTLS..."
+  else
+    server_args+=(-auth=none)
+    echo "Starting external IPAM container ${container} without TLS (auth disabled)..."
+  fi
+
   $OCI_BIN run -d --name "$container" --network kind \
     -p "127.0.0.1:${port}:9500" \
-    -v "${data_dir}:/data" \
-    "$image" -listen=:9500 -db=/data/ipam.db -auth=none >/dev/null
+    "${mounts[@]}" \
+    "$image" "${server_args[@]}" >/dev/null
 
   local ip=""
   for _ in $(seq 1 30); do
@@ -538,17 +639,38 @@ deploy_ipam_container() {
   echo "External IPAM kind-network IP: ${IPAM_IP}"
 }
 
+# ipam_curl runs curl against the plugin's published port, adding the client
+# credentials when mTLS is on. The hub's certificate is used for probes: with
+# mTLS every request needs some identity, and /v1/status accepts any valid one.
+ipam_curl() {
+  local scheme="http"
+  local args=()
+  if [ -n "$IPAM_CERT_DIR" ]; then
+    scheme="https"
+    args+=(
+      --cacert "${IPAM_CERT_DIR}/ca.crt"
+      --cert "${IPAM_CERT_DIR}/${IPAM_PROBE_CLUSTER:-plexus-hub}.crt"
+      --key "${IPAM_CERT_DIR}/${IPAM_PROBE_CLUSTER:-plexus-hub}.key"
+      # The published port is on 127.0.0.1 but the certificate names the
+      # container, so point the SNI/verification at the name it carries.
+      --resolve "${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}:127.0.0.1"
+    )
+  fi
+  local host="127.0.0.1"
+  [ -n "$IPAM_CERT_DIR" ] && host="${IPAM_CONTAINER:-plexus-ipam}"
+  curl -fsS "${args[@]}" "${scheme}://${host}:${IPAM_PORT:-9500}$1"
+}
+
 wait_for_ipam() {
-  local url="http://127.0.0.1:${IPAM_PORT:-9500}/v1/status"
-  echo "Waiting for external IPAM at ${url}..."
+  echo "Waiting for external IPAM /v1/status..."
   for _ in $(seq 1 60); do
-    if curl -fsS "$url" >/dev/null 2>&1; then
+    if ipam_curl /v1/status >/dev/null 2>&1; then
       echo "External IPAM is ready"
       return 0
     fi
     sleep 1
   done
-  echo "error: external IPAM did not become ready at ${url}" >&2
+  echo "error: external IPAM did not become ready" >&2
   $OCI_BIN logs "${IPAM_CONTAINER:-plexus-ipam}" 2>&1 | tail -20 || true
   exit 1
 }
@@ -586,6 +708,11 @@ deploy_plexus_controller() {
       --set "ovnKubernetes.externalIPAM.url=${EXTERNAL_IPAM_URL}"
       --set "ovnKubernetes.externalIPAM.timeoutSeconds=${EXTERNAL_IPAM_TIMEOUT:-5}"
     )
+    if [ -n "$IPAM_CA_PEM" ]; then
+      # Travels in the CUDN so every cluster verifies the same server;
+      # client credentials deliberately do not, they are per-cluster.
+      helm_args+=(--set-string "ovnKubernetes.externalIPAM.caBundle=${IPAM_CA_PEM}")
+    fi
   fi
 
   echo "Installing Plexus via Helm into ${cluster_name}..."

@@ -97,10 +97,24 @@ KUBECONFIG="$hub_kc" kubectl wait \
   --for=condition=Ready "administrativenetworkdomain/${AND_NAME}" --timeout=5m
 KUBECONFIG="$hub_kc" kubectl get "administrativenetworkdomain/${AND_NAME}" -o wide
 
+# With mTLS the plugin answers nobody without a client certificate, so reuse
+# the ones the kind scripts generated. Any valid identity may read /v1/status.
+CERT_DIR="${IPAM_CERT_DIR:-/tmp/plexus-ipam-certs}"
+ipam_curl_args=()
+if [ -f "${CERT_DIR}/ca.crt" ] && [ -f "${CERT_DIR}/${HUB_NAME}.crt" ]; then
+  ipam_curl_args=(
+    --cacert "${CERT_DIR}/ca.crt"
+    --cert "${CERT_DIR}/${HUB_NAME}.crt"
+    --key "${CERT_DIR}/${HUB_NAME}.key"
+    --resolve "${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}:127.0.0.1"
+  )
+  : "${IPAM_URL:=https://${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}}"
+fi
+
 if [ -n "$IPAM_URL" ]; then
   echo ""
   echo "--- external IPAM status (${IPAM_URL}) ---"
-  status="$(curl -fsS "${IPAM_URL%/}/v1/status")"
+  status="$(curl -fsS "${ipam_curl_args[@]}" "${IPAM_URL%/}/v1/status")"
   echo "$status"
   if command -v jq >/dev/null 2>&1; then
     echo "$status" | jq -e '.ready == true' >/dev/null

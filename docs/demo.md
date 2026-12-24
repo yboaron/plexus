@@ -34,6 +34,7 @@ what happened.
 
 | Component | Where | What it does |
 |---|---|---|
+| PKI (`/tmp/plexus-ipam-certs`) | Host | Throwaway CA: one server cert for the plugin, one client cert per cluster with `CN = <cluster>` |
 | Plexus controller | Hub | Watches AND CRs, renders ns + CUDN + VTEP + RA on every cluster |
 | OVN-K (fork) | Every cluster | CNI + EVPN + external IPAM client in cluster-manager |
 | atlas-ipam | Container on kind bridge | The IPAM server (OKEP-6831): register/allocate/release/list |
@@ -57,6 +58,31 @@ spec:
 
 No `clusterSelector` → stretched to every cluster. `Private` = intra-domain
 routing enabled, no external BGP export.
+
+## How a cluster proves who it is (mTLS)
+
+```
+cluster-manager                              atlas
+  presents tls.crt from                        verifies it chains to the
+  --external-ipam-cert-dir   ───handshake───▶  client CA, reads CN
+  (CN = plexus-hub)                            identity = "plexus-hub"
+                                                     │
+  POST /v1/networks/<net>/clusters/plexus-hub/...    │
+                              └── must match ────────┘  else 403
+```
+
+The identity is the certificate's Common Name, so it cannot be typed by the
+caller. Two consequences shape the deployment:
+
+- **The CN must equal `--cluster-name`.** cluster-manager checks this at
+  startup and refuses to start the network otherwise — a mismatch would
+  otherwise 403 every allocation and look like pods stuck `Pending`.
+- **Credentials are per-cluster and never in the CUDN.** Only the `caBundle`
+  (which verifies the *server*) travels in the API object; each cluster's
+  client certificate comes from its own mounted Secret.
+
+Both sides re-read their certificate when the file changes, so an issuer such
+as cert-manager can rotate without restarting either.
 
 ## How a pod gets an address (OKEP-6831)
 
@@ -84,7 +110,12 @@ Client → cockroachdb.cockroach-vpc-db.svc.clusterset.local:26257  (ONE name)
 make kind-external-ipam CLUSTERS=3 WORKERS=0   # ~25 min (bring up everything)
 make kind-cockroachdb                           # ~5 min  (deploy DB, run tests)
 make kind-restart-reconcile                     # ~3 min  (orphan release)
+make kind-ipam-mtls                             # ~1 min  (identity enforcement)
 ```
+
+The environment uses mTLS by default; `--no-ipam-mtls` on
+`contrib/plexus-kind-multi.sh` falls back to a plaintext plugin with
+authentication disabled.
 
 Or use CI: Actions → **Demo Verification** → Run workflow (same thing on a
 fresh GitHub runner).
@@ -108,6 +139,13 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 - Write via hub, read via both spokes → cross-cluster replication
 - Workload rows climbing → continuous writes are running
 
+**mTLS** (`verify-ipam-mtls.sh`) — identity is proven, not claimed:
+- A valid client certificate is accepted → 200
+- No client certificate → **refused at the handshake**
+- A certificate with a real cluster's CN from an **untrusted CA** → refused
+- A genuine certificate used against **another cluster's path** → 403
+  (the handshake succeeds here; only the server-side identity check stops it)
+
 **Restart reconcile** (`verify-restart-reconcile.sh`):
 - Delete a pod while cluster-manager is scaled to zero → the allocation is
   orphaned (no event will ever release it)
@@ -127,7 +165,9 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 | Decision | Why |
 |---|---|
 | External IPAM for the stretched subnet | Built-in per-cluster IPAM would hand out the same address in two clusters → silent L2 collisions |
-| URL per-CUDN, identity per cluster | URL replicates with the network; `--cluster-name` must differ; credentials never in the CUDN |
+| URL + caBundle per-CUDN, credentials per cluster | Both replicate with the network and are not secret; the client certificate must differ per cluster, so it comes from a Secret instead |
+| Cluster identity from the certificate CN | A header can be typed by anyone who can reach the plugin; a CN is verified against the client CA during the handshake |
+| Certificate reload without restart | Issuers rotate well before expiry, and restarting cluster-manager is what the orphan reconcile works to keep cheap |
 | DNS names as node identity (`--advertise-addr`) | Node identity survives IP changes; `node status` shows DNS names |
 | Virtual service name for clients | One hostname; driver-level connect-time failover; no client-side logic |
 | Health-aware DNS registration | Dead node's IP must stop being served or clients keep hitting it |
@@ -137,7 +177,7 @@ contrib/cockroachdb.sh ui    # port-forwards :8080, prints a walkthrough
 
 See [external-ipam-poc-open-questions.md](external-ipam-poc-open-questions.md)
 for the full list — notably service-based discovery (blocked on upstream
-PR #6794), mTLS, atlas HA, and the OCP deployment model.
+PR #6794), atlas HA, and the OCP deployment model.
 
 ## Repository layout
 

@@ -100,6 +100,9 @@ WORKERS=1
 SKIP_BUILD=false
 DELETE=false
 EXTERNAL_IPAM=false
+# mTLS is the default whenever external IPAM is on: the header authenticator
+# lets anyone who can reach the plugin claim any cluster's identity.
+EXTERNAL_IPAM_MTLS=true
 ATLAS_IPAM_PATH="${ATLAS_IPAM_PATH:-${PLEXUS_DIR}/../atlas-ipam-dev}"
 IPAM_IMAGE="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
 IPAM_CONTAINER="${IPAM_CONTAINER:-plexus-ipam}"
@@ -119,6 +122,7 @@ while [[ $# -gt 0 ]]; do
     --skip-build)   SKIP_BUILD=true; shift ;;
     --force-build)  FORCE_BUILD=true; shift ;;
     --external-ipam) EXTERNAL_IPAM=true; shift ;;
+    --no-ipam-mtls) EXTERNAL_IPAM_MTLS=false; shift ;;
     --ipam-path)    ATLAS_IPAM_PATH="$2"; shift 2 ;;
     --ipam-image)   IPAM_IMAGE="$2"; shift 2 ;;
     --and)          EXTERNAL_IPAM_AND="$2"; shift 2 ;;
@@ -423,11 +427,21 @@ echo ""
 
 if [ "$EXTERNAL_IPAM" = true ]; then
   echo "=== Phase 3b: External IPAM ==="
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    mapfile -t ipam_cert_clusters < <(all_cluster_names)
+    generate_ipam_certs "${ipam_cert_clusters[@]}"
+  fi
   deploy_ipam_container
   wait_for_ipam
-  # OVN-K's cluster-manager is hostNetwork, so it reaches the IPAM server via
-  # the server's kind-network IP, not via cluster DNS.
-  EXTERNAL_IPAM_URL="http://${IPAM_IP}:9500"
+  # OVN-K's cluster-manager is hostNetwork and cannot use cluster DNS, so it
+  # reaches the plugin over the kind network. With mTLS the address has to be
+  # the name the server certificate was issued for; kind nodes are containers
+  # on that network, so Docker's embedded DNS resolves it for them.
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    EXTERNAL_IPAM_URL="https://${IPAM_CONTAINER:-plexus-ipam}:9500"
+  else
+    EXTERNAL_IPAM_URL="http://${IPAM_IP}:9500"
+  fi
   export EXTERNAL_IPAM_URL
   echo "External IPAM URL: ${EXTERNAL_IPAM_URL}"
   echo ""
@@ -476,11 +490,16 @@ echo ""
 if [ "$EXTERNAL_IPAM" = true ]; then
   echo "=== Phase 7: External IPAM AND and verification ==="
   create_external_ipam_and
+  # With mTLS the plugin speaks TLS only and the certificate names the
+  # container, so the probe has to use that name rather than a plaintext
+  # loopback URL. Leaving it unset lets the script pick it up from the PKI.
+  ipam_probe_url=(--ipam-url "http://127.0.0.1:${IPAM_PORT}")
+  [ "$EXTERNAL_IPAM_MTLS" = true ] && ipam_probe_url=()
   "${SCRIPT_DIR}/verify-external-ipam.sh" \
     --hub "$HUB_NAME" --spokes "$SPOKE_COUNT" --spoke-prefix "$SPOKE_PREFIX" \
     --and "$EXTERNAL_IPAM_AND" --subnet "$EXTERNAL_IPAM_SUBNET" \
     --cidr "$EXTERNAL_IPAM_CIDR" \
-    --ipam-url "http://127.0.0.1:${IPAM_PORT}"
+    ${ipam_probe_url[@]+"${ipam_probe_url[@]}"}
   echo ""
 fi
 
@@ -508,5 +527,8 @@ if [ "$EXTERNAL_IPAM" = true ]; then
   echo "External IPAM:"
   echo "  URL:  ${EXTERNAL_IPAM_URL}"
   echo "  AND:  ${EXTERNAL_IPAM_AND} (subnet ${EXTERNAL_IPAM_SUBNET}, ${EXTERNAL_IPAM_CIDR})"
-  echo "  Verify: contrib/verify-external-ipam.sh --hub ${HUB_NAME} --spokes ${SPOKE_COUNT} --and ${EXTERNAL_IPAM_AND} --subnet ${EXTERNAL_IPAM_SUBNET} --ipam-url http://127.0.0.1:${IPAM_PORT}"
+  echo "  Verify: contrib/verify-external-ipam.sh --hub ${HUB_NAME} --spokes ${SPOKE_COUNT} --and ${EXTERNAL_IPAM_AND} --subnet ${EXTERNAL_IPAM_SUBNET}"
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    echo "  mTLS:   certificates in ${IPAM_CERT_DIR}; contrib/verify-ipam-mtls.sh --spokes ${SPOKE_COUNT}"
+  fi
 fi
