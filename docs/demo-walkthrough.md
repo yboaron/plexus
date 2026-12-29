@@ -330,29 +330,36 @@ the step can be repeated without colliding with an earlier run.)
 ```bash
 KUBECONFIG=$KC/plexus-spoke-1.conf kubectl -n $NS run crdb-client \
   --rm -i --restart=Never --image=cockroachdb/cockroach:v25.1.0 --command -- \
-  /cockroach/cockroach sql --insecure \
-  --host=cockroachdb.cockroach-vpc-db.svc.clusterset.local:26257 \
-  -d demo -e "SELECT * FROM demo.kv ORDER BY k;"
+  bash -c 'for i in $(seq 1 12); do
+    /cockroach/cockroach sql --insecure \
+      --host=cockroachdb.cockroach-vpc-db.svc.clusterset.local:26257 \
+      -d demo -e "SELECT * FROM demo.kv ORDER BY k;" && exit 0
+    sleep 5
+  done; exit 1'
 ```
 ```
+ERROR: cannot dial server.
+... dial tcp 10.50.0.4:26257: connect: no route to host
+Failed running "sql"
 k   v                       ts
 1   written-during-outage   2026-12-28 11:04:39.048821
 ```
 
-> **If the first attempt fails with `no route to host`, run it again.**
-> spoke-1 has no pods on the stretched network at this point — its database
-> node is scaled to zero — and the first pod to rejoin has to wait for BGP
-> EVPN to converge before it can reach addresses in the other clusters.
-> About nine seconds in this environment, after which it works every time.
+**The first loop iteration fails on purpose.** spoke-1 has no pods on the
+stretched network — its database node is scaled to zero — so the client
+pod is the first there, and OVN-K only programs the node's EVPN
+configuration once a pod is attached. Until the BGP session learns the
+remote routes (~10 seconds), there is no route to the other clusters; the
+loop keeps the pod alive across that window, and the next iteration gets
+the rows. A one-shot `cockroach sql` would exit on the error and `--rm`
+would withdraw the EVPN configuration again, so re-running it loses the
+same race.
 
 **spoke-1 has no database node running**, and a plain pod there just queried
-the database.
-
-No manifest and no network annotation were needed: creating a pod in that
-namespace is enough, because the CUDN is the namespace's primary network.
-The pod took `10.50.0.7` from the same IPAM pool, resolved the clusterset
-name to the two surviving addresses, connected to a node in a **different
-Kubernetes cluster**, and the traffic crossed the EVPN fabric to get there.
+the database. No manifest was needed — the CUDN is the namespace's primary
+network. The pod took `10.50.0.7` from the same IPAM pool, resolved the
+clusterset name to the two surviving addresses, and reached a node in a
+**different Kubernetes cluster** across the EVPN fabric.
 
 ### 10. This is how a real workload reaches the database
 
