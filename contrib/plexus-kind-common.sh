@@ -159,28 +159,78 @@ load_ovn_image() {
 
 # Adapted from ovn-kubernetes/contrib/kind-common.sh: enable_multi_net(),
 # install_online_ovn_kubernetes_crds().
+# fetch_retry downloads a URL to a file, retrying transient failures with a
+# linear backoff. raw.githubusercontent.com serves an occasional 503, and the
+# CRD fetches below run once per cluster, so without this a single bad response
+# anywhere in a multi-cluster bring-up takes the whole run down.
+#
+# An empty file counts as a failure: a 200 with a truncated body is the case a
+# plain `curl -f` would not catch.
+fetch_retry() {
+  local url=$1 dest=$2
+  local attempts=${FETCH_RETRIES:-5}
+  local attempt
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    if curl -fsSL --connect-timeout 10 --max-time 120 -o "$dest" "$url" &&
+       [ -s "$dest" ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$attempts" ]; then
+      echo "    fetch failed (attempt ${attempt}/${attempts}), retrying in $((attempt * 3))s: ${url}" >&2
+      sleep $((attempt * 3))
+    fi
+  done
+  echo "ERROR: could not fetch ${url} after ${attempts} attempts" >&2
+  return 1
+}
+
+# apply_remote_manifest fetches a manifest with retries and applies it from
+# disk rather than piping the download straight into kubectl. Applying from a
+# file keeps a failed download from reaching the cluster as a partial manifest,
+# and keeps the download's exit status from being swallowed by the pipe.
+apply_remote_manifest() {
+  local kubeconfig=$1 url=$2
+  local tmp rc=0
+  tmp="$(mktemp)"
+  if ! fetch_retry "$url" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  KUBECONFIG="$kubeconfig" kubectl apply -f "$tmp" || rc=$?
+  rm -f "$tmp"
+  return $rc
+}
+
 install_ovnk_crds() {
   local kubeconfig=$1
   echo "Installing OVN-Kubernetes prerequisite CRDs..."
 
   local multus_version="v4.1.3"
   echo "  Multus CNI ${multus_version} (provides NetworkAttachmentDefinition CRD)..."
-  wget -qO- "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${multus_version}/deployments/multus-daemonset.yml" | \
-    sed -e "s|multus-cni:snapshot|multus-cni:${multus_version}|g" | \
-    KUBECONFIG="$kubeconfig" kubectl apply -f -
+  local multus_manifest rc=0
+  multus_manifest="$(mktemp)"
+  if ! fetch_retry "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${multus_version}/deployments/multus-daemonset.yml" \
+       "$multus_manifest"; then
+    rm -f "$multus_manifest"
+    return 1
+  fi
+  sed -i -e "s|multus-cni:snapshot|multus-cni:${multus_version}|g" "$multus_manifest"
+  KUBECONFIG="$kubeconfig" kubectl apply -f "$multus_manifest" || rc=$?
+  rm -f "$multus_manifest"
+  [ "$rc" -eq 0 ] || return $rc
 
   echo "  Multi-network-policy CRD..."
-  KUBECONFIG="$kubeconfig" kubectl apply -f \
+  apply_remote_manifest "$kubeconfig" \
     "https://raw.githubusercontent.com/k8snetworkplumbingwg/multi-networkpolicy/refs/tags/v1.0.1/scheme.yml"
 
   echo "  IPAMClaim CRD..."
-  KUBECONFIG="$kubeconfig" kubectl apply -f \
+  apply_remote_manifest "$kubeconfig" \
     "https://raw.githubusercontent.com/k8snetworkplumbingwg/ipamclaims/v0.5.1-alpha/artifacts/k8s.cni.cncf.io_ipamclaims.yaml"
 
   echo "  AdminNetworkPolicy + BaselineAdminNetworkPolicy CRDs..."
-  KUBECONFIG="$kubeconfig" kubectl apply -f \
+  apply_remote_manifest "$kubeconfig" \
     "https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.1.5/config/crd/experimental/policy.networking.k8s.io_adminnetworkpolicies.yaml"
-  KUBECONFIG="$kubeconfig" kubectl apply -f \
+  apply_remote_manifest "$kubeconfig" \
     "https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.1.5/config/crd/experimental/policy.networking.k8s.io_baselineadminnetworkpolicies.yaml"
 }
 
