@@ -39,6 +39,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/plexus-paths.sh"
 OCI_BIN="${OCI_BIN:-docker}"
 
+# A teardown that cannot reach the container runtime must not get as far as
+# removing output/. The clusters would survive, their kubeconfigs and the
+# IPAM PKI would not, and what is left is harder to clean up than what we
+# started with. Check first and remove nothing, rather than reporting a clean
+# slate that is not one.
+if ! oci_err="$($OCI_BIN info 2>&1 >/dev/null)"; then
+  {
+    echo "ERROR: cannot talk to the container runtime (${OCI_BIN}). Nothing was removed."
+    echo
+    echo "$oci_err" | sed 's/^/  /'
+    echo
+    echo "If this is group membership rather than a stopped daemon, re-run"
+    echo "under the docker group:"
+    echo
+    echo "  sg docker -c \"make kind-cleanup\""
+  } >&2
+  exit 1
+fi
+
 echo "=== Deleting kind environments ==="
 # Both, unconditionally: either may have been the one that ran, and each is
 # a no-op when its clusters do not exist.
@@ -79,21 +98,39 @@ done
 
 echo
 echo "=== What is left ==="
-leftover_clusters="$(kind get clusters 2>/dev/null | grep -E '^plexus-' || true)"
-if [ -n "$leftover_clusters" ]; then
-  echo "WARNING: kind clusters still present:"
-  echo "$leftover_clusters" | sed 's/^/  /'
+# Each probe is checked for success separately from its output. A command
+# that failed produces no output, and reporting that as "nothing left" is how
+# a broken teardown comes to look like a clean one.
+leftovers=0
+
+if clusters="$(kind get clusters 2>&1)"; then
+  leftover_clusters="$(echo "$clusters" | grep -E '^plexus-' || true)"
+  if [ -n "$leftover_clusters" ]; then
+    echo "WARNING: kind clusters still present:"
+    echo "$leftover_clusters" | sed 's/^/  /'
+    leftovers=1
+  else
+    echo "No plexus kind clusters."
+  fi
 else
-  echo "No plexus kind clusters."
+  echo "WARNING: could not list kind clusters, so cannot confirm they are gone:"
+  echo "$clusters" | sed 's/^/  /'
+  leftovers=1
 fi
 
-leftover_containers="$($OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null \
-  | grep -E '^(plexus-|ovn-)' || true)"
-if [ -n "$leftover_containers" ]; then
-  echo "WARNING: containers still present:"
-  echo "$leftover_containers" | sed 's/^/  /'
+if containers="$($OCI_BIN ps -a --format '{{.Names}}' 2>&1)"; then
+  leftover_containers="$(echo "$containers" | grep -E '^(plexus-|ovn-)' || true)"
+  if [ -n "$leftover_containers" ]; then
+    echo "WARNING: containers still present:"
+    echo "$leftover_containers" | sed 's/^/  /'
+    leftovers=1
+  else
+    echo "No plexus containers."
+  fi
 else
-  echo "No plexus containers."
+  echo "WARNING: could not list containers, so cannot confirm they are gone:"
+  echo "$containers" | sed 's/^/  /'
+  leftovers=1
 fi
 
 images="$($OCI_BIN images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
@@ -104,4 +141,9 @@ if [ -n "$images" ]; then
 fi
 
 echo
+if [ "$leftovers" -ne 0 ]; then
+  echo "Teardown INCOMPLETE -- see the warnings above. The next bring-up will" >&2
+  echo "not start from scratch." >&2
+  exit 1
+fi
 echo "Done. The next bring-up starts from scratch."
