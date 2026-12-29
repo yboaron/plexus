@@ -1,0 +1,261 @@
+name: Demo Verification
+
+# Runs the full external-IPAM + CockroachDB demo on a fresh GitHub runner:
+# three kind clusters, stretched L2 CUDN, external IPAM, the database, and
+# the fail test. This is the only automated check that exercises the bug
+# class this project actually hit (integration-level), and it doubles as a
+# reproducibility proof: a green run here means "works on a clean machine",
+# not just on the author's laptop.
+#
+# Usage: Actions tab -> Demo Verification -> Run workflow -> select the
+# poc/external-ipam branch. Expect ~25-35 min with a cached OVN-K image,
+# ~45-75 min when it builds the image in-workflow.
+#
+# Prerequisite (once, and after OVN-K branch changes): run the
+# "Build OVN-K Image" workflow so the cached image exists in GHCR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ovnk-repository:
+        description: "ovn-kubernetes fork repository"
+        default: "yboaron/ovn-kubernetes"
+      ovnk-ref:
+        description: "ovn-kubernetes ref: branch or full commit SHA (empty = the commit pinned in plexus go.mod)"
+        default: ""
+      atlas-repository:
+        description: "atlas-ipam repository"
+        default: "yboaron/atlas-ipam-dev"
+      atlas-ref:
+        description: "atlas-ipam ref"
+        default: "feat/okep-6831-server"
+      use-cached-ovn-image:
+        description: "Pull the OVN-K image from GHCR instead of building"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  # The IPAM plugin's HA story needs no kind clusters: it is PostgreSQL, two
+  # server replicas electing a leader, and a load balancer, all containers on
+  # the kind Docker network. Running it as its own job keeps it a couple of
+  # minutes rather than tacking it onto the hour-long demo, and keeps a
+  # failover test -- which deliberately kills a process -- from disturbing
+  # the environment the CockroachDB demo is running on.
+  ipam-ha:
+    name: External IPAM high availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout plexus
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clone atlas-ipam (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.atlas-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ inputs.atlas-ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "atlas-ipam @ ${{ inputs.atlas-ref }}:"
+          git -C "$dir" log --oneline -1
+
+      - name: Build the IPAM server image
+        run: |
+          docker build -t localhost/atlas-ipam:ext-ipam "${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+
+      - name: Run the HA stack and verify failover
+        run: |
+          set -o pipefail
+          # The deploy functions put everything on the kind network, which
+          # normally exists because a cluster made it. There is no cluster
+          # here, so create it.
+          docker network inspect kind >/dev/null 2>&1 || docker network create kind
+          OCI_BIN=docker IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
+            contrib/ipam-ha-standalone.sh 2>&1 | tee ipam-ha.log
+
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: |
+          docker ps -a || true
+          for c in plexus-ipam plexus-ipam-a plexus-ipam-b plexus-ipam-db; do
+            echo "=== $c ==="
+            docker logs "$c" 2>&1 | tail -40 || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ipam-ha-logs
+          path: ipam-ha.log
+          if-no-files-found: ignore
+
+  demo:
+    name: Bring up the environment and run the demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # One node per cluster keeps the run inside the runner's 16GB RAM and
+      # matches the one-CockroachDB-node-per-cluster demo topology.
+      CLUSTERS: "3"
+      WORKERS: "0"
+    steps:
+      - name: Free disk space (kind + the OVN-K image need headroom)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/codeql 2>/dev/null || true
+          sudo docker system prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Checkout plexus
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The OVN-K dependency is pinned in plexus's go.mod (the `replace`
+      # directive pointing at the fork). By default the workflow checks out
+      # exactly that commit, so the image built from this checkout matches
+      # the module the plexus controller binary compiles against. Override
+      # ovnk-ref only when deliberately testing ahead of the pin.
+      - name: Resolve the OVN-K ref from go.mod
+        id: ovnkref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ inputs.ovnk-ref }}" ]; then
+            ref="${{ inputs.ovnk-ref }}"
+            echo "Using ovnk-ref from workflow input: ${ref}"
+          else
+            short="$(grep -oP '^replace github\.com/ovn-kubernetes/ovn-kubernetes/go-controller =>.* v0\.0\.0-\d+-\K[0-9a-f]+' go.mod)"
+            if [ -z "$short" ]; then
+              echo "error: could not find the ovn-kubernetes fork pin in go.mod" >&2
+              exit 1
+            fi
+            # git fetch needs a full 40-char SHA or a ref name; short SHAs are
+            # not valid fetch refs. Resolve the pin to its full SHA via the
+            # GitHub API (works for any commit reachable from a branch).
+            ref="$(gh api "repos/${{ inputs.ovnk-repository }}/commits/${short}" --jq .sha)"
+            echo "Using the OVN-K commit pinned in go.mod: ${short} -> ${ref}"
+          fi
+          # Normalize to a full 40-char SHA: the cached image is tagged by
+          # commit SHA, so a stale cache is impossible — a changed branch
+          # simply has no cached image yet and builds fresh.
+          if ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            ref="$(gh api "repos/${{ inputs.ovnk-repository }}/commits/${ref}" --jq .sha)"
+            echo "Resolved to full SHA: ${ref}"
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
+      # Sibling directories match the layout the kind scripts default to
+      # (../ovn-kubernetes-ext-ipam, ../atlas-ipam-dev). actions/checkout
+      # cannot write outside the workspace, so clone via git instead; the
+      # parent of the workspace is runner-writable.
+      - name: Clone the OVN-Kubernetes fork (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../ovn-kubernetes-ext-ipam"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.ovnk-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ steps.ovnkref.outputs.ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "ovn-kubernetes @ ${{ steps.ovnkref.outputs.ref }}:"
+          git -C "$dir" log --oneline -1
+
+      - name: Clone atlas-ipam (sibling directory)
+        run: |
+          dir="${GITHUB_WORKSPACE}/../atlas-ipam-dev"
+          git init -q "$dir"
+          git -C "$dir" remote add origin "https://github.com/${{ inputs.atlas-repository }}.git"
+          git -C "$dir" fetch -q --depth 1 origin "${{ inputs.atlas-ref }}"
+          git -C "$dir" checkout -q FETCH_HEAD
+          echo "atlas-ipam @ ${{ inputs.atlas-ref }}:"
+          git -C "$dir" log --oneline -1
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install kind, kubectl, helm
+        run: |
+          # kind from GitHub releases — kind.k8s.io was unreachable from
+          # runners, while github.com infrastructure resolved reliably.
+          KIND_VER="$(curl -sSL --retry 5 --retry-all-errors \
+            https://api.github.com/repos/kubernetes-sigs/kind/releases/latest | \
+            grep -oP '"tag_name":\s*"\K[^"]+')"
+          echo "kind ${KIND_VER}"
+          curl -sSLo ./kind --retry 5 --retry-all-errors \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VER}/kind-linux-amd64"
+          sudo install -m 0755 ./kind /usr/local/bin/kind
+          KUBECTL_VER="$(curl -sSL --retry 5 --retry-all-errors https://dl.k8s.io/release/stable.txt)"
+          curl -sSLo ./kubectl --retry 5 --retry-all-errors \
+            "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl"
+          sudo install -m 0755 ./kubectl /usr/local/bin/kubectl
+          curl -sSL --retry 5 --retry-all-errors \
+            https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          kind version
+          kubectl version --client=true
+          helm version --short
+
+      - name: Pull the cached OVN-K image (falls back to building in-workflow)
+        if: ${{ inputs.use-cached-ovn-image }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+          img="ghcr.io/${{ github.repository_owner }}/ovn-daemonset-fedora:${{ steps.ovnkref.outputs.ref }}"
+          if docker pull "$img"; then
+            docker tag "$img" localhost/ovn-daemonset-fedora:ext-ipam
+            echo "Cached image pulled for ${{ steps.ovnkref.outputs.ref }}; the bring-up will skip the OVN-K build."
+          else
+            echo "No cached image for ${{ steps.ovnkref.outputs.ref }}; the bring-up will build it (slow, ~20-40 min extra)."
+          fi
+
+      - name: Bring up the environment (3 clusters, external IPAM, stretched AND)
+        run: |
+          set -o pipefail
+          make kind-external-ipam 2>&1 | tee bringup.log
+
+      - name: Deploy and verify CockroachDB on the stretched subnet
+        run: |
+          set -o pipefail
+          make kind-cockroachdb 2>&1 | tee cockroachdb.log
+
+      # Runs after CockroachDB so the reconcile has real allocations to leave
+      # alone, not just the two pods the test makes itself.
+      - name: Verify the external-IPAM restart reconcile
+        run: |
+          set -o pipefail
+          make kind-restart-reconcile 2>&1 | tee restart-reconcile.log
+
+      - name: Verify external-IPAM mTLS identity enforcement
+        run: |
+          set -o pipefail
+          make kind-ipam-mtls 2>&1 | tee ipam-mtls.log
+
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: |
+          echo "=== docker ps ==="
+          docker ps -a 2>/dev/null || true
+          echo "=== kind clusters ==="
+          kind get clusters 2>/dev/null || true
+          for kc in "$HOME"/plexus-*.conf; do
+            [ -f "$kc" ] || continue
+            echo "=== $(basename "$kc") ==="
+            KUBECONFIG="$kc" kubectl get pods -A 2>/dev/null || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-logs
+          path: |
+            bringup.log
+            cockroachdb.log
+            restart-reconcile.log
+            ipam-mtls.log
+          if-no-files-found: ignore
