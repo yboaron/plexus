@@ -21,6 +21,16 @@
 #   --workers N          Worker nodes per cluster (default: 1)
 #   --skip-build         Reuse existing OVN image
 #   --force-build        Rebuild OVN image even if it exists
+#   --external-ipam      Deploy the external IPAM server and wire OVN-K/Plexus to it
+#   --no-ipam-mtls       Run the IPAM server without mTLS (plaintext, auth disabled)
+#   --ipam-ha            Run the IPAM server highly available: PostgreSQL, two
+#                        replicas electing a leader, and a load balancer in
+#                        front, matching how it is deployed on a real cluster
+#   --ipam-path PATH     External IPAM repo (default: ../atlas-ipam-dev)
+#   --ipam-image IMAGE   External IPAM image (default: localhost/atlas-ipam:dev)
+#   --and NAME           AND to create in external-IPAM mode (default: cockroach-vpc)
+#   --subnet NAME        Subnet name for that AND (default: db)
+#   --cidr CIDR          Subnet CIDR for that AND (default: 10.50.0.0/16)
 #   --delete             Tear down all clusters and exit
 #
 # Topology (hub + 2 spokes, CIDR_BASE=1):
@@ -93,6 +103,24 @@ SPOKE_PREFIX="plexus-spoke"
 WORKERS=1
 SKIP_BUILD=false
 DELETE=false
+EXTERNAL_IPAM=false
+# mTLS is the default whenever external IPAM is on: the header authenticator
+# lets anyone who can reach the plugin claim any cluster's identity.
+EXTERNAL_IPAM_MTLS=true
+# Off by default: the single SQLite container is quicker to start and is all
+# the CockroachDB demo needs. Turning it on swaps in the topology a real
+# cluster uses -- PostgreSQL, two replicas electing a leader, and a load
+# balancer -- without changing anything downstream of it.
+EXTERNAL_IPAM_HA=false
+ATLAS_IPAM_PATH="${ATLAS_IPAM_PATH:-${PLEXUS_DIR}/../atlas-ipam-dev}"
+IPAM_IMAGE="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+IPAM_CONTAINER="${IPAM_CONTAINER:-plexus-ipam}"
+IPAM_PORT="${IPAM_PORT:-9500}"
+IPAM_DATA_DIR="${IPAM_DATA_DIR:-${PLEXUS_IPAM_DATA_DIR}}"
+EXTERNAL_IPAM_URL=""
+EXTERNAL_IPAM_AND="${EXTERNAL_IPAM_AND:-cockroach-vpc}"
+EXTERNAL_IPAM_SUBNET="${EXTERNAL_IPAM_SUBNET:-db}"
+EXTERNAL_IPAM_CIDR="${EXTERNAL_IPAM_CIDR:-10.50.0.0/16}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -102,19 +130,53 @@ while [[ $# -gt 0 ]]; do
     --workers)      WORKERS="$2"; shift 2 ;;
     --skip-build)   SKIP_BUILD=true; shift ;;
     --force-build)  FORCE_BUILD=true; shift ;;
+    --external-ipam) EXTERNAL_IPAM=true; shift ;;
+    --no-ipam-mtls) EXTERNAL_IPAM_MTLS=false; shift ;;
+    --ipam-ha)      EXTERNAL_IPAM_HA=true; shift ;;
+    --ipam-path)    ATLAS_IPAM_PATH="$2"; shift 2 ;;
+    --ipam-image)   IPAM_IMAGE="$2"; shift 2 ;;
+    --and)          EXTERNAL_IPAM_AND="$2"; shift 2 ;;
+    --subnet)       EXTERNAL_IPAM_SUBNET="$2"; shift 2 ;;
+    --cidr)         EXTERNAL_IPAM_CIDR="$2"; shift 2 ;;
     --delete)       DELETE=true; shift ;;
     *)              echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
-HUB_KUBECONFIG="${HOME}/${HUB_NAME}.conf"
+HUB_KUBECONFIG="$(plexus_kubeconfig "$HUB_NAME")"
 
 spoke_name()      { echo "${SPOKE_PREFIX}-${1}"; }
-spoke_kubeconfig(){ echo "${HOME}/$(spoke_name "$1").conf"; }
+spoke_kubeconfig(){ plexus_kubeconfig "$(spoke_name "$1")"; }
 
 all_cluster_names() {
   echo "$HUB_NAME"
   for ((i = 1; i <= SPOKE_COUNT; i++)); do spoke_name "$i"; done
+}
+
+# Create the stretched L2 AND used by the external-IPAM PoC. No
+# clusterSelector means every cluster in the inventory receives the same
+# subnet, which is exactly the stretched-L2 model.
+create_external_ipam_and() {
+  echo "Creating AND ${EXTERNAL_IPAM_AND} with stretched L2 subnet ${EXTERNAL_IPAM_SUBNET} (${EXTERNAL_IPAM_CIDR})..."
+  KUBECONFIG="$HUB_KUBECONFIG" kubectl apply -f - <<EOF
+apiVersion: plexus.io/v1beta1
+kind: AdministrativeNetworkDomain
+metadata:
+  name: ${EXTERNAL_IPAM_AND}
+spec:
+  subnets:
+    - name: ${EXTERNAL_IPAM_SUBNET}
+      cidrs: ["${EXTERNAL_IPAM_CIDR}"]
+      type: Private
+EOF
+
+  echo "Waiting for AND ${EXTERNAL_IPAM_AND} to become Ready..."
+  if ! KUBECONFIG="$HUB_KUBECONFIG" kubectl wait \
+      --for=condition=Ready "administrativenetworkdomain/${EXTERNAL_IPAM_AND}" --timeout=10m; then
+    echo "error: AND ${EXTERNAL_IPAM_AND} did not become Ready" >&2
+    KUBECONFIG="$HUB_KUBECONFIG" kubectl describe "administrativenetworkdomain/${EXTERNAL_IPAM_AND}" || true
+    exit 1
+  fi
 }
 
 # ── Cross-cluster routing ─────────────────────────────────────────────────────
@@ -184,12 +246,24 @@ setup_inter_cluster_routing() {
 
 if [ "$DELETE" = true ]; then
   echo "=== Deleting all Plexus clusters ==="
-  for name in $(all_cluster_names); do
+  # Remove the external containers FIRST: plexus-frr is attached to every
+  # per-cluster Docker network, and a network with active endpoints cannot
+  # be removed (the rm would fail silently and leave the network behind).
+  cleanup_external_frr
+  cleanup_ipam_container
+  rm -rf "${IPAM_DATA_DIR}"
+  # Discover every cluster this script may have created (the hub plus any
+  # spoke matching the prefix) so teardown is complete regardless of the
+  # --spokes value used when the environment was created.
+  delete_names=("$HUB_NAME")
+  for existing in $(kind get clusters 2>/dev/null | grep -E "^${SPOKE_PREFIX}-[0-9]+$" || true); do
+    delete_names+=("$existing")
+  done
+  for name in "${delete_names[@]}"; do
     kind delete cluster --name "$name" 2>/dev/null || true
-    rm -f "${HOME}/${name}.conf"
+    rm -f "$(plexus_kubeconfig "$name")"
     delete_docker_network "$name"
   done
-  cleanup_external_frr
   echo "Done."
   exit 0
 fi
@@ -263,12 +337,15 @@ echo ""
 
 echo "=== Phase 1: Images ==="
 if [ "$SKIP_BUILD" = true ]; then
-  OVN_IMAGE="localhost/ovn-daemonset-fedora:dev"
-  PLEXUS_IMAGE="localhost/plexus-controller:dev"
+  OVN_IMAGE="${OVN_IMAGE_NAME:-localhost/ovn-daemonset-fedora:dev}"
+  PLEXUS_IMAGE="${PLEXUS_IMAGE_NAME:-localhost/plexus-controller:dev}"
   echo "Skipping image builds, using existing images"
 else
   build_ovn_image
   build_plexus_image
+  if [ "$EXTERNAL_IPAM" = true ]; then
+    build_ipam_image
+  fi
 fi
 echo ""
 
@@ -284,6 +361,7 @@ create_cluster() {
   echo "--- Cluster ${name} (index=${index}): pods=${POD_CIDR} svcs=${SVC_CIDR}" \
        "net=${network} (${DOCKER_NETWORK_SUBNET}) ---"
 
+  mkdir -p "$(dirname "$kubeconfig")"
   if kind get clusters 2>/dev/null | grep -qx "$name"; then
     echo "Cluster ${name} already exists, skipping creation"
   else
@@ -334,6 +412,19 @@ echo "=== Phase 3: External FRR route reflector ==="
 # network so it can peer with all cluster nodes across their L2 domains.
 deploy_external_frr "$HUB_KUBECONFIG"
 
+# The hub needs the same treatment as the spokes: an FRR endpoint on the
+# hub's Docker network and the hub nodes configured as BGP neighbors.
+# demo.sh does both when the container is freshly created; when an existing
+# plexus-frr is reused it does neither, which left the hub unable to peer
+# (its RouteAdvertisements can never be accepted without BGP) and made the
+# frr_ip lookup in configure_frr_k8s_peering fail on a missing endpoint.
+connect_frr_to_network "$HUB_NETWORK"
+hub_ips=()
+while IFS= read -r ip; do
+  hub_ips+=("$ip")
+done < <(get_node_ips "$HUB_NAME" "$HUB_NETWORK")
+add_frr_neighbors "${hub_ips[@]}"
+
 for ((i = 1; i <= SPOKE_COUNT; i++)); do
   spoke_net=$(spoke_name "$i")
   connect_frr_to_network "$spoke_net"
@@ -344,6 +435,36 @@ for ((i = 1; i <= SPOKE_COUNT; i++)); do
   add_frr_neighbors "${spoke_ips[@]}"
 done
 echo ""
+
+if [ "$EXTERNAL_IPAM" = true ]; then
+  echo "=== Phase 3b: External IPAM ==="
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    mapfile -t ipam_cert_clusters < <(all_cluster_names)
+    generate_ipam_certs "${ipam_cert_clusters[@]}"
+  fi
+  if [ "$EXTERNAL_IPAM_HA" = true ]; then
+    # PostgreSQL + two replicas + a load balancer, standing in for the
+    # Deployment and Service a real cluster would use. The load balancer
+    # answers to the same name and port as the single container, so
+    # everything downstream is unchanged.
+    deploy_ipam_ha_stack
+  else
+    deploy_ipam_container
+    wait_for_ipam
+  fi
+  # OVN-K's cluster-manager is hostNetwork and cannot use cluster DNS, so it
+  # reaches the plugin over the kind network. With mTLS the address has to be
+  # the name the server certificate was issued for; kind nodes are containers
+  # on that network, so Docker's embedded DNS resolves it for them.
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    EXTERNAL_IPAM_URL="https://${IPAM_CONTAINER:-plexus-ipam}:9500"
+  else
+    EXTERNAL_IPAM_URL="http://${IPAM_IP}:9500"
+  fi
+  export EXTERNAL_IPAM_URL
+  echo "External IPAM URL: ${EXTERNAL_IPAM_URL}"
+  echo ""
+fi
 
 echo "=== Phase 4: OVN-Kubernetes + FRR-K8s ==="
 
@@ -385,6 +506,22 @@ for ((i = 1; i <= SPOKE_COUNT; i++)); do
 done
 echo ""
 
+if [ "$EXTERNAL_IPAM" = true ]; then
+  echo "=== Phase 7: External IPAM AND and verification ==="
+  create_external_ipam_and
+  # With mTLS the plugin speaks TLS only and the certificate names the
+  # container, so the probe has to use that name rather than a plaintext
+  # loopback URL. Leaving it unset lets the script pick it up from the PKI.
+  ipam_probe_url=(--ipam-url "http://127.0.0.1:${IPAM_PORT}")
+  [ "$EXTERNAL_IPAM_MTLS" = true ] && ipam_probe_url=()
+  "${SCRIPT_DIR}/verify-external-ipam.sh" \
+    --hub "$HUB_NAME" --spokes "$SPOKE_COUNT" --spoke-prefix "$SPOKE_PREFIX" \
+    --and "$EXTERNAL_IPAM_AND" --subnet "$EXTERNAL_IPAM_SUBNET" \
+    --cidr "$EXTERNAL_IPAM_CIDR" \
+    ${ipam_probe_url[@]+"${ipam_probe_url[@]}"}
+  echo ""
+fi
+
 echo "============================================"
 echo "  Multi-cluster Plexus environment is ready"
 echo "============================================"
@@ -404,3 +541,17 @@ echo "  KUBECONFIG=${HUB_KUBECONFIG} kubectl get pods -n plexus-system"
 echo ""
 echo "Spoke Secrets:"
 echo "  KUBECONFIG=${HUB_KUBECONFIG} kubectl -n plexus-system get secrets -l plexus.io/cluster=true"
+if [ "$EXTERNAL_IPAM" = true ]; then
+  echo ""
+  echo "External IPAM:"
+  echo "  URL:  ${EXTERNAL_IPAM_URL}"
+  echo "  AND:  ${EXTERNAL_IPAM_AND} (subnet ${EXTERNAL_IPAM_SUBNET}, ${EXTERNAL_IPAM_CIDR})"
+  echo "  Verify: contrib/verify-external-ipam.sh --hub ${HUB_NAME} --spokes ${SPOKE_COUNT} --and ${EXTERNAL_IPAM_AND} --subnet ${EXTERNAL_IPAM_SUBNET}"
+  if [ "$EXTERNAL_IPAM_MTLS" = true ]; then
+    echo "  mTLS:   certificates in ${IPAM_CERT_DIR}; contrib/verify-ipam-mtls.sh --spokes ${SPOKE_COUNT}"
+  fi
+  if [ "$EXTERNAL_IPAM_HA" = true ]; then
+    echo "  HA:     ${IPAM_CONTAINER}-{a,b} behind ${IPAM_CONTAINER}, state in ${IPAM_CONTAINER}-db"
+    echo "          contrib/verify-ipam-ha.sh"
+  fi
+fi

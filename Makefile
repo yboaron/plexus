@@ -142,16 +142,96 @@ clean: ## Remove build artifacts
 
 ##@ KIND Clusters
 
+OCI_BIN ?= docker
 OVN_KUBERNETES_PATH ?= $(shell cd ../ovn-kubernetes 2>/dev/null && pwd)
+EXTERNAL_IPAM_OVN_KUBERNETES_PATH ?= $(shell cd ../ovn-kubernetes-ext-ipam 2>/dev/null && pwd)
+ATLAS_IPAM_PATH ?= $(shell cd ../atlas-ipam-dev 2>/dev/null && pwd)
+EXTERNAL_IPAM_AND ?= cockroach-vpc
+EXTERNAL_IPAM_SUBNET ?= db
+EXTERNAL_IPAM_CIDR ?= 10.50.0.0/16
+
+# Total kind clusters (hub + spokes). 2 is the default dev environment;
+# set CLUSTERS=3 for the CockroachDB one-node-per-cluster demo.
+CLUSTERS ?= 2
+# Worker nodes per cluster. WORKERS=0 gives single-node clusters, which
+# keeps the 3-cluster environment lighter on RAM than the 2-cluster one.
+WORKERS ?= 1
 
 .PHONY: kind
 kind: ## Create a single-cluster Plexus dev environment with EVPN
-	OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-kind.sh
+	OCI_BIN=$(OCI_BIN) OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-kind.sh
 
 .PHONY: kind-multi
-kind-multi: ## Create a multi-cluster (hub + 1 spoke) Plexus dev environment
-	OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) contrib/plexus-kind-multi.sh --spokes 1
+kind-multi: ## Create a multi-cluster (hub + CLUSTERS-1 spokes) dev environment
+	OCI_BIN=$(OCI_BIN) OVN_KUBERNETES_PATH=$(OVN_KUBERNETES_PATH) \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS)
 
 .PHONY: kind-delete
 kind-delete: ## Tear down all Plexus KIND clusters
-	@contrib/plexus-kind-multi.sh --delete 2>/dev/null; contrib/plexus-kind.sh --delete 2>/dev/null; true
+	@OCI_BIN=$(OCI_BIN) contrib/plexus-kind-multi.sh --delete 2>/dev/null; OCI_BIN=$(OCI_BIN) contrib/plexus-kind.sh --delete 2>/dev/null; true
+
+.PHONY: image-dev
+image-dev: ## Build a dev controller image using the local OVN-K replace
+	CGO_ENABLED=0 go build -o bin/plexus-controller ./cmd/controller/
+	$(OCI_BIN) build -f Dockerfile.dev -t localhost/plexus-controller:dev .
+
+.PHONY: kind-external-ipam
+kind-external-ipam: ## Create a CLUSTERS-node kind env with external IPAM and a stretched L2 AND
+	OCI_BIN=$(OCI_BIN) \
+	OVN_KUBERNETES_PATH=$(EXTERNAL_IPAM_OVN_KUBERNETES_PATH) \
+	ATLAS_IPAM_PATH=$(ATLAS_IPAM_PATH) \
+	OVN_IMAGE_NAME=localhost/ovn-daemonset-fedora:ext-ipam \
+	PLEXUS_IMAGE_NAME=localhost/plexus-controller:ext-ipam \
+	IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS) --external-ipam \
+	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
+
+.PHONY: kind-external-ipam-delete
+kind-external-ipam-delete: ## Tear down the external IPAM kind environment (any cluster count)
+	OCI_BIN=$(OCI_BIN) contrib/plexus-kind-multi.sh --delete
+
+.PHONY: kind-cleanup
+kind-cleanup: ## Remove everything the kind demo created, so the next run starts from scratch
+	OCI_BIN=$(OCI_BIN) contrib/plexus-kind-clean.sh
+
+.PHONY: kind-cockroachdb
+kind-cockroachdb: ## Deploy and verify CockroachDB on the stretched subnet (one node per cluster)
+	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1))
+
+.PHONY: kind-cockroachdb-deploy
+kind-cockroachdb-deploy: ## Deploy CockroachDB only, without the verify and fail tests
+	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1)) deploy
+
+.PHONY: kind-cockroachdb-dns
+kind-cockroachdb-dns: ## Re-register the clusterset DNS records (EXCLUDE=<cluster> to leave one out)
+	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1)) \
+	  $(if $(EXCLUDE),--exclude $(EXCLUDE),) dns
+
+.PHONY: kind-cockroachdb-clean
+kind-cockroachdb-clean: ## Remove CockroachDB and undo the CoreDNS patch, leaving the clusters up
+	OCI_BIN=$(OCI_BIN) contrib/cockroachdb.sh --spokes $$(($(CLUSTERS)-1)) clean
+
+.PHONY: kind-restart-reconcile
+kind-restart-reconcile: ## Verify orphaned external-IPAM allocations are released on cluster-manager restart
+	OCI_BIN=$(OCI_BIN) contrib/verify-restart-reconcile.sh \
+	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
+
+.PHONY: kind-ipam-mtls
+kind-ipam-mtls: ## Verify the external IPAM plugin authenticates callers by certificate
+	contrib/verify-ipam-mtls.sh --spokes $$(($(CLUSTERS)-1))
+
+.PHONY: kind-external-ipam-ha
+kind-external-ipam-ha: ## Same as kind-external-ipam, but run the IPAM plugin highly available
+	OCI_BIN=$(OCI_BIN) \
+	OVN_KUBERNETES_PATH=$(EXTERNAL_IPAM_OVN_KUBERNETES_PATH) \
+	ATLAS_IPAM_PATH=$(ATLAS_IPAM_PATH) \
+	OVN_IMAGE_NAME=localhost/ovn-daemonset-fedora:ext-ipam \
+	PLEXUS_IMAGE_NAME=localhost/plexus-controller:ext-ipam \
+	IPAM_IMAGE=localhost/atlas-ipam:ext-ipam \
+	contrib/plexus-kind-multi.sh --spokes $$(($(CLUSTERS)-1)) --workers $(WORKERS) \
+	  --external-ipam --ipam-ha \
+	  --and $(EXTERNAL_IPAM_AND) --subnet $(EXTERNAL_IPAM_SUBNET) --cidr $(EXTERNAL_IPAM_CIDR)
+
+.PHONY: kind-ipam-ha
+kind-ipam-ha: ## Verify the external IPAM plugin keeps serving, and keeps its state, when a replica dies
+	OCI_BIN=$(OCI_BIN) contrib/verify-ipam-ha.sh

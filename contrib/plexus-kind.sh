@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-KUBECONFIG_FILE="${HOME}/${CLUSTER_NAME}.conf"
+KUBECONFIG_FILE="$(plexus_kubeconfig "$CLUSTER_NAME")"
 export KUBECONFIG="$KUBECONFIG_FILE"
 
 DOCKER_NET="plexus-${CLUSTER_NAME}"
@@ -68,6 +68,7 @@ echo "=== Creating KIND cluster: ${CLUSTER_NAME} ==="
 create_docker_network "$DOCKER_NET" "$DOCKER_NETWORK_SUBNET"
 kind_config=$(generate_kind_config "$WORKERS" "$POD_CIDR" "$SVC_CIDR")
 
+mkdir -p "$(dirname "$KUBECONFIG_FILE")"
 if kind get clusters 2>/dev/null | grep -qx "$CLUSTER_NAME"; then
   echo "Cluster ${CLUSTER_NAME} already exists, skipping creation"
 else

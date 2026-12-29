@@ -7,6 +7,8 @@
 set -euo pipefail
 
 PLEXUS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=contrib/plexus-paths.sh
+source "${PLEXUS_DIR}/contrib/plexus-paths.sh"
 OVN_KUBERNETES_PATH="${OVN_KUBERNETES_PATH:-}"
 OCI_BIN="${OCI_BIN:-docker}"
 
@@ -135,7 +137,7 @@ configure_node_sysctl() {
 }
 
 build_ovn_image() {
-  local image_name="localhost/ovn-daemonset-fedora:dev"
+  local image_name="${OVN_IMAGE_NAME:-localhost/ovn-daemonset-fedora:dev}"
   if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
     echo "OVN image ${image_name} already exists, skipping build (use --force-build to rebuild)"
     OVN_IMAGE="$image_name"
@@ -193,6 +195,24 @@ helm_install_ovnk() {
   local helm_chart="${OVN_KUBERNETES_PATH}/helm/ovn-kubernetes"
   local values_file="${helm_chart}/values-single-node-zone.yaml"
 
+  local external_ipam_args=()
+  if [ "${EXTERNAL_IPAM:-false}" = true ]; then
+    # Every cluster sharing the flat pool must present a distinct identity.
+    external_ipam_args=(
+      --set global.externalIPAM.enabled=true
+      --set global.externalIPAM.clusterName="${name}"
+    )
+    if [ -n "$IPAM_CERT_DIR" ]; then
+      # The Secret must exist before cluster-manager starts: it refuses to
+      # start a network whose certificate CN disagrees with clusterName,
+      # and a missing certificate is the same failure.
+      install_ipam_client_cert "$name" "$kubeconfig"
+      external_ipam_args+=(
+        --set global.externalIPAM.certSecretName="${IPAM_CLIENT_CERT_SECRET:-external-ipam-client-cert}"
+      )
+    fi
+  fi
+
   KUBECONFIG="$kubeconfig" helm upgrade --install ovn-kubernetes "$helm_chart" \
     -f "$values_file" \
     --set k8sAPIServer="${api_url}" \
@@ -213,7 +233,16 @@ helm_install_ovnk() {
     --set global.advertisedUDNIsolationMode=loose \
     --set-string global.v4JoinSubnet="${JOIN_SUBNET}" \
     --set-string global.v4TransitSubnet="${TRANSIT_SUBNET}" \
-    --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}"
+    --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}" \
+    ${external_ipam_args[@]+"${external_ipam_args[@]}"}
+
+  # The image tag is stable across runs (kind load), so a re-run that loaded
+  # new image content must force the control-plane pods to pick it up; the
+  # cluster-manager in that deployment is the only component that talks to
+  # the external IPAM plugin. wait_for_ovnk, called right after this, waits
+  # for the restart to complete.
+  KUBECONFIG="$kubeconfig" kubectl -n ovn-kubernetes rollout restart \
+      deployment/ovnkube-control-plane 2>/dev/null || true
 }
 
 # Adapted from ovn-kubernetes/contrib/kind-common.sh: clone_frr().
@@ -402,13 +431,17 @@ PROBE
 
   # Resolve FRR's IP on this cluster's Docker network so frr-k8s nodes peer
   # with the correct address (each cluster reaches FRR via its own subnet).
+  # docker inspect exits 1 with a template error when the container has no
+  # endpoint on that network; `|| true` keeps the kind-bridge fallback
+  # reachable — without it, set -e aborts the script silently (the error
+  # goes to the suppressed stderr) before the fallback can run.
   local frr_ip
   frr_ip=$($OCI_BIN inspect plexus-frr \
-    --format "{{(index .NetworkSettings.Networks \"${frr_network}\").IPAddress}}" 2>/dev/null)
+    --format "{{(index .NetworkSettings.Networks \"${frr_network}\").IPAddress}}" 2>/dev/null || true)
   if [ -z "$frr_ip" ]; then
     echo "Warning: could not get FRR IP on network '${frr_network}'; falling back to kind bridge"
     frr_ip=$($OCI_BIN inspect plexus-frr \
-      --format "{{(index .NetworkSettings.Networks \"kind\").IPAddress}}" 2>/dev/null)
+      --format "{{(index .NetworkSettings.Networks \"kind\").IPAddress}}" 2>/dev/null || true)
   fi
 
   echo "Applying FRR-K8s peering config (FRR neighbor: ${frr_ip})..."
@@ -433,15 +466,472 @@ EOF
 }
 
 build_plexus_image() {
-  local image_name="localhost/plexus-controller:dev"
+  local image_name="${PLEXUS_IMAGE_NAME:-localhost/plexus-controller:dev}"
   if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
     echo "Plexus image ${image_name} already exists, skipping build (use --force-build to rebuild)"
     PLEXUS_IMAGE="$image_name"
     return
   fi
-  echo "Building Plexus controller image..."
-  $OCI_BIN build -t "$image_name" "$PLEXUS_DIR"
+  # The PoC branch carries a development-only replace to the local
+  # OVN-Kubernetes worktree. That path is outside the Docker build context, so
+  # any build on this branch must use the host-built binary + Dockerfile.dev.
+  # CGO_ENABLED=0 is required: the dev image is distroless/static, and a
+  # host-built cgo binary (dynamic glibc interpreter) fails there with
+  # "exec /plexus-controller: no such file or directory".
+  if [ "${EXTERNAL_IPAM:-false}" = true ] || \
+      grep -q '^replace github.com/ovn-kubernetes/ovn-kubernetes/go-controller ' "$PLEXUS_DIR/go.mod"; then
+    echo "Building Plexus controller binary against the local OVN-K worktree..."
+    ( cd "$PLEXUS_DIR" && CGO_ENABLED=0 go build -o bin/plexus-controller ./cmd/controller/ )
+    echo "Building Plexus controller dev image..."
+    $OCI_BIN build -f "$PLEXUS_DIR/Dockerfile.dev" -t "$image_name" "$PLEXUS_DIR"
+  else
+    echo "Building Plexus controller image..."
+    $OCI_BIN build -t "$image_name" "$PLEXUS_DIR"
+  fi
   PLEXUS_IMAGE="$image_name"
+}
+
+build_ipam_image() {
+  local image_name="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local path="${ATLAS_IPAM_PATH:-${PLEXUS_DIR}/../atlas-ipam-dev}"
+
+  if [ "${FORCE_BUILD:-false}" != true ] && $OCI_BIN image inspect "$image_name" >/dev/null 2>&1; then
+    echo "External IPAM image ${image_name} already exists, skipping build (use --force-build to rebuild)"
+    IPAM_IMAGE="$image_name"
+    return
+  fi
+  if [ ! -f "${path}/Dockerfile" ]; then
+    echo "error: external IPAM repository not found at ${path} (set ATLAS_IPAM_PATH)" >&2
+    exit 1
+  fi
+  echo "Building external IPAM image from ${path}..."
+  $OCI_BIN build -t "$image_name" "$path"
+  IPAM_IMAGE="$image_name"
+}
+
+# generate_ipam_certs builds a throwaway PKI for the external IPAM plugin:
+# one CA, a server certificate for the plugin, and one client certificate per
+# cluster whose Common Name is that cluster's name.
+#
+# The CN is not cosmetic. The plugin takes the caller's identity from it and
+# rejects a {cluster} path value that disagrees, and cluster-manager refuses to
+# start a network whose --cluster-name does not match its own certificate. So
+# "one cert per cluster, CN = cluster name" is the whole provisioning rule.
+#
+# The server certificate is issued for the DNS name plexus-ipam rather than an
+# IP: the container's address is not known until it starts, but the
+# certificate has to exist before that. Kind nodes are themselves containers on
+# the kind network, so Docker's embedded DNS resolves the name for them.
+#
+# One CA signs both sides here for brevity. A real deployment would more
+# likely have a server CA and a client CA, which the two flags already allow.
+#
+# The CA is a long-lived TRUST ANCHOR and is deliberately NOT regenerated on
+# every run. Clusters receive it once, at ovn-k deploy time, through the Helm
+# chart's externalIPAM.caBundle; nothing re-reads it afterwards. So minting a
+# new CA while clusters are running silently breaks every one of them --
+# cluster-manager fails the handshake with "certificate signed by unknown
+# authority" and crash-loops, and the only recovery is redeploying ovn-k
+# everywhere. Redeploying just the IPAM server must never do that.
+#
+# This matches how a real deployment behaves: the CA comes from cert-manager,
+# the OCP service CA, or a corporate PKI, is provisioned once when a cluster
+# is onboarded, and outlives any individual server rollout. Leaf certificates
+# are issued FROM it as needed.
+#
+# So this function is idempotent and additive: it reuses a usable CA, issues
+# only the leaf certificates that are missing or no longer chain to it, and
+# never removes a certificate belonging to a cluster it was not asked about.
+# Set IPAM_CA_ROTATE=1 to deliberately rotate the CA, which reissues
+# everything and requires redeploying ovn-k on every cluster.
+IPAM_CERT_DIR=""
+IPAM_CA_PEM=""
+
+# issue_leaf_cert <dir> <name> <purpose: client|server> [dns]
+# Issues <name>.crt/.key from the CA in <dir>, but only if the existing one
+# is missing or does not chain to the current CA.
+issue_leaf_cert() {
+  local dir=$1 name=$2 purpose=$3 dns=${4:-}
+  local ext
+
+  if [ -s "${dir}/${name}.crt" ] && [ -s "${dir}/${name}.key" ] \
+     && openssl verify -CAfile "${dir}/ca.crt" "${dir}/${name}.crt" >/dev/null 2>&1 \
+     && openssl x509 -checkend 86400 -noout -in "${dir}/${name}.crt" >/dev/null 2>&1; then
+    # A server certificate must also still cover the name clients dial.
+    if [ "$purpose" != server ] \
+       || openssl x509 -noout -ext subjectAltName -in "${dir}/${name}.crt" 2>/dev/null \
+          | grep -q "DNS:${dns}\b"; then
+      return 1  # reusable: nothing issued
+    fi
+  fi
+
+  if [ "$purpose" = server ]; then
+    ext="$(printf 'subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' "$dns")"
+  else
+    ext="$(printf 'extendedKeyUsage=clientAuth\n')"
+  fi
+
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "${dir}/${name}.key" -out "${dir}/${name}.csr" \
+    -subj "/CN=${name}" >/dev/null 2>&1
+  openssl x509 -req -in "${dir}/${name}.csr" \
+    -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" -CAcreateserial \
+    -out "${dir}/${name}.crt" -days 3650 \
+    -extfile <(printf '%s' "$ext") >/dev/null 2>&1
+  return 0  # issued
+}
+
+generate_ipam_certs() {
+  local clusters=("$@")
+  local dir="${IPAM_CERT_DIR_OVERRIDE:-${PLEXUS_IPAM_CERT_DIR}}"
+  local dns="${IPAM_CONTAINER:-plexus-ipam}"
+
+  mkdir -p "$dir"
+
+  if [ "${IPAM_CA_ROTATE:-0}" = 1 ]; then
+    echo "IPAM_CA_ROTATE=1: rotating the external IPAM CA."
+    echo "  every cluster must have ovn-k redeployed to pick up the new bundle."
+    rm -f "${dir}"/*.crt "${dir}"/*.key "${dir}"/*.csr "${dir}"/*.srl
+  fi
+
+  if [ -s "${dir}/ca.crt" ] && [ -s "${dir}/ca.key" ] \
+     && openssl x509 -checkend 86400 -noout -in "${dir}/ca.crt" >/dev/null 2>&1; then
+    echo "Reusing the external IPAM CA in ${dir} (clusters already trust it)."
+  else
+    echo "Creating the external IPAM CA in ${dir}..."
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -keyout "${dir}/ca.key" -out "${dir}/ca.crt" \
+      -subj "/CN=plexus-ipam-ca" >/dev/null 2>&1
+  fi
+
+  # Server certificate. subjectAltName is what clients actually verify;
+  # the CN is ignored for that purpose by any modern TLS stack.
+  if issue_leaf_cert "$dir" server server "$dns"; then
+    echo "  issued server certificate (DNS:${dns})"
+  fi
+
+  local cluster
+  for cluster in "${clusters[@]}"; do
+    if issue_leaf_cert "$dir" "$cluster" client; then
+      echo "  issued client certificate for ${cluster} (CN=${cluster})"
+    else
+      echo "  reusing client certificate for ${cluster} (CN=${cluster})"
+    fi
+  done
+
+  # The server runs as nonroot and reads these from a bind mount.
+  chmod 0644 "${dir}"/*.crt "${dir}"/*.key
+  IPAM_CERT_DIR="$dir"
+  IPAM_CA_PEM="$(cat "${dir}/ca.crt")"
+}
+
+# install_ipam_client_cert creates the Secret cluster-manager mounts.
+install_ipam_client_cert() {
+  local cluster=$1 kubeconfig=$2
+  local secret="${IPAM_CLIENT_CERT_SECRET:-external-ipam-client-cert}"
+
+  KUBECONFIG="$kubeconfig" kubectl create namespace ovn-kubernetes \
+    --dry-run=client -o yaml | KUBECONFIG="$kubeconfig" kubectl apply -f - >/dev/null
+  KUBECONFIG="$kubeconfig" kubectl -n ovn-kubernetes create secret tls "$secret" \
+    --cert="${IPAM_CERT_DIR}/${cluster}.crt" \
+    --key="${IPAM_CERT_DIR}/${cluster}.key" \
+    --dry-run=client -o yaml | KUBECONFIG="$kubeconfig" kubectl apply -f - >/dev/null
+  echo "  installed client certificate secret ${secret} in ${cluster}"
+}
+
+# deploy_ipam_container starts the external IPAM server on the shared kind
+# Docker network. OVN-K's cluster-manager runs with hostNetwork and cannot use
+# cluster DNS, so the server is reached over the kind network (same pattern as
+# plexus-frr). With certificates generated it runs with -auth=mtls and takes
+# each caller's identity from the client certificate; without them it falls
+# back to -auth=none for a plaintext PoC run.
+IPAM_IP=""
+deploy_ipam_container() {
+  local container="${IPAM_CONTAINER:-plexus-ipam}"
+  local image="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local data_dir="${IPAM_DATA_DIR:-${PLEXUS_IPAM_DATA_DIR}}"
+  local port="${IPAM_PORT:-9500}"
+
+  cleanup_ipam_container
+  mkdir -p "$data_dir"
+  # The server image runs as nonroot; keep the PoC bind mount writable.
+  chmod 0777 "$data_dir" 2>/dev/null || true
+
+  local mounts=(-v "${data_dir}:/data")
+  local server_args=(-listen=:9500 -db=/data/ipam.db)
+  if [ -n "$IPAM_CERT_DIR" ]; then
+    mounts+=(-v "${IPAM_CERT_DIR}:/certs:ro")
+    server_args+=(
+      -auth=mtls
+      -tls-cert=/certs/server.crt
+      -tls-key=/certs/server.key
+      -tls-client-ca=/certs/ca.crt
+    )
+    echo "Starting external IPAM container ${container} with mTLS..."
+  else
+    server_args+=(-auth=none)
+    echo "Starting external IPAM container ${container} without TLS (auth disabled)..."
+  fi
+
+  $OCI_BIN run -d --name "$container" --network kind \
+    -p "127.0.0.1:${port}:9500" \
+    "${mounts[@]}" \
+    "$image" "${server_args[@]}" >/dev/null
+
+  local ip=""
+  for _ in $(seq 1 30); do
+    ip=$($OCI_BIN inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$container" 2>/dev/null || true)
+    if [ -n "$ip" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "error: external IPAM container has no kind-network IP" >&2
+    $OCI_BIN logs "$container" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  IPAM_IP="$ip"
+  echo "External IPAM kind-network IP: ${IPAM_IP}"
+}
+
+# deploy_ipam_ha_stack starts the plugin as a highly available set instead of
+# a single container: PostgreSQL, two server replicas electing a leader, and a
+# load balancer in front.
+#
+# This mirrors how it is deployed on a real cluster, so the same topology is
+# exercised locally:
+#
+#   kind (here)                      Kubernetes / OCP
+#   -------------------------------  -----------------------------
+#   plexus-ipam-db container         PostgreSQL StatefulSet or RDS
+#   plexus-ipam-{a,b} containers     Deployment, replicas: 2
+#   plexus-ipam (haproxy)            Service
+#   haproxy /v1/status check         readinessProbe on /v1/status
+#
+# The load balancer takes the name plexus-ipam -- the name the single
+# container uses -- on purpose. The server certificate, the URL handed to
+# cluster-manager and the mTLS verification all keep working untouched, which
+# is the same trick a Service plays: the stable name belongs to the service,
+# not to any one replica.
+#
+# Routing is leader-aware rather than round-robin. A standby answers 503 to
+# everything including /v1/status, so an HTTP health check against that path
+# marks it down and traffic only ever reaches the leader -- the behaviour a
+# readinessProbe gives on a cluster. The 503 then only covers the gap between
+# a leadership change and the health check noticing.
+deploy_ipam_ha_stack() {
+  local lb="${IPAM_CONTAINER:-plexus-ipam}"
+  local image="${IPAM_IMAGE:-localhost/atlas-ipam:dev}"
+  local port="${IPAM_PORT:-9500}"
+  local pg_image="${IPAM_PG_IMAGE:-docker.io/library/postgres:17-alpine}"
+  local db="${lb}-db"
+  local replicas=("${lb}-a" "${lb}-b")
+
+  cleanup_ipam_container
+
+  echo "Starting external IPAM database ${db}..."
+  $OCI_BIN run -d --name "$db" --network kind \
+    -e POSTGRES_USER=atlas -e POSTGRES_PASSWORD=atlas -e POSTGRES_DB=atlas \
+    "$pg_image" >/dev/null
+
+  # The replicas have no retry on their first connection, so wait for the
+  # database to accept one rather than letting them exit.
+  local ready=""
+  local i
+  for i in $(seq 1 60); do
+    if $OCI_BIN exec "$db" pg_isready -U atlas -d atlas >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$ready" ]; then
+    echo "error: external IPAM database did not become ready" >&2
+    $OCI_BIN logs "$db" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  echo "  database ready"
+
+  local dsn="postgres://atlas:atlas@${db}:5432/atlas?sslmode=disable"
+  local lease_ttl="${IPAM_LEASE_TTL:-6s}"
+
+  local replica
+  for replica in "${replicas[@]}"; do
+    local mounts=()
+    local server_args=(
+      -listen=:9500
+      "-health-listen=:${IPAM_HEALTH_PORT:-9501}"
+      -store=postgres
+      "-dsn=${dsn}"
+      -leader-election
+      "-identity=${replica}"
+      "-lease-ttl=${lease_ttl}"
+    )
+    if [ -n "$IPAM_CERT_DIR" ]; then
+      mounts+=(-v "${IPAM_CERT_DIR}:/certs:ro")
+      server_args+=(
+        -auth=mtls
+        -tls-cert=/certs/server.crt
+        -tls-key=/certs/server.key
+        -tls-client-ca=/certs/ca.crt
+      )
+    else
+      server_args+=(-auth=none)
+    fi
+    $OCI_BIN run -d --name "$replica" --network kind \
+      "${mounts[@]}" "$image" "${server_args[@]}" >/dev/null
+    echo "  started replica ${replica}"
+  done
+
+  deploy_ipam_lb "$lb" "$port" "${replicas[@]}"
+
+  local ip=""
+  for i in $(seq 1 30); do
+    ip=$($OCI_BIN inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$lb" 2>/dev/null || true)
+    [ -n "$ip" ] && break
+    sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "error: external IPAM load balancer has no kind-network IP" >&2
+    $OCI_BIN logs "$lb" 2>&1 | tail -20 || true
+    exit 1
+  fi
+  IPAM_IP="$ip"
+  echo "External IPAM (HA) kind-network IP: ${IPAM_IP}"
+
+  # Nothing is reachable until a replica has won the lease and the health
+  # check has seen it: until then the load balancer has no live backend.
+  # wait_for_ipam already tests exactly that, since a standby's /v1/status is
+  # a 503 and curl -f treats it as a failure.
+  wait_for_ipam
+}
+
+# deploy_ipam_lb runs the haproxy that stands in for a Service.
+deploy_ipam_lb() {
+  local lb=$1 port=$2
+  shift 2
+  local replicas=("$@")
+  local conf_dir="${IPAM_LB_CONF_DIR:-${PLEXUS_IPAM_LB_DIR}}"
+
+  rm -rf "$conf_dir"
+  mkdir -p "$conf_dir"
+
+  # TCP mode, not HTTP: with mTLS the TLS session has to reach the replica
+  # intact or the client certificate -- the caller's whole identity -- would
+  # terminate here and be lost. A Kubernetes Service passes through the same
+  # way.
+  #
+  # The health check goes to the plaintext health port rather than to the
+  # API, for the same reason kubelet does: a check against the mTLS API
+  # would need a client certificate of its own, and would fail the handshake
+  # for the leader just as surely as for a standby. /readyz reports
+  # leadership and needs no credentials.
+  local check_port="${IPAM_HEALTH_PORT:-9501}"
+
+  {
+    echo "global"
+    echo "  log stdout format raw local0"
+    echo ""
+    echo "defaults"
+    echo "  mode tcp"
+    echo "  log global"
+    echo "  timeout connect 5s"
+    echo "  timeout client 120s"
+    echo "  timeout server 120s"
+    echo ""
+    echo "frontend ipam"
+    echo "  bind *:9500"
+    echo "  default_backend ipam_replicas"
+    echo ""
+    echo "backend ipam_replicas"
+    # The leader-aware part: /readyz is 200 only on the replica holding the
+    # lease, so only that one is ever a live backend. This is the job a
+    # readinessProbe would do, except that a Deployment cannot gate
+    # readiness on leadership without stalling its own rollouts -- so on
+    # Kubernetes this falls to the client retrying the standby's 503
+    # instead. See deploy/ha/deployment.yaml in the atlas repo.
+    echo "  option httpchk GET /readyz"
+    echo "  http-check expect status 200"
+    local replica
+    for replica in "${replicas[@]}"; do
+      echo "  server ${replica} ${replica}:9500 check port ${check_port} inter 1s fall 2 rise 1"
+    done
+  } > "${conf_dir}/haproxy.cfg"
+
+  echo "Starting external IPAM load balancer ${lb}..."
+  $OCI_BIN run -d --name "$lb" --network kind \
+    -p "127.0.0.1:${port}:9500" \
+    -v "${conf_dir}:/conf:ro" \
+    "${IPAM_LB_IMAGE:-docker.io/library/haproxy:2.9-alpine}" \
+    -f /conf/haproxy.cfg >/dev/null
+}
+
+# ipam_curl runs curl against the plugin's published port, adding the client
+# credentials when mTLS is on. The hub's certificate is used for probes: with
+# mTLS every request needs some identity, and /v1/status accepts any valid one.
+ipam_curl() {
+  local scheme="http"
+  local args=()
+  if [ -n "$IPAM_CERT_DIR" ]; then
+    scheme="https"
+    args+=(
+      --cacert "${IPAM_CERT_DIR}/ca.crt"
+      --cert "${IPAM_CERT_DIR}/${IPAM_PROBE_CLUSTER:-plexus-hub}.crt"
+      --key "${IPAM_CERT_DIR}/${IPAM_PROBE_CLUSTER:-plexus-hub}.key"
+      # The published port is on 127.0.0.1 but the certificate names the
+      # container, so point the SNI/verification at the name it carries.
+      --resolve "${IPAM_CONTAINER:-plexus-ipam}:${IPAM_PORT:-9500}:127.0.0.1"
+    )
+  fi
+  local host="127.0.0.1"
+  [ -n "$IPAM_CERT_DIR" ] && host="${IPAM_CONTAINER:-plexus-ipam}"
+  curl -fsS "${args[@]}" "${scheme}://${host}:${IPAM_PORT:-9500}$1"
+}
+
+wait_for_ipam() {
+  echo "Waiting for external IPAM /v1/status..."
+  for _ in $(seq 1 60); do
+    if ipam_curl /v1/status >/dev/null 2>&1; then
+      echo "External IPAM is ready"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "error: external IPAM did not become ready" >&2
+  local container
+  for container in $(ipam_containers); do
+    echo "--- ${container} ---" >&2
+    $OCI_BIN logs "$container" 2>&1 | tail -20 >&2 || true
+  done
+  exit 1
+}
+
+# cleanup_ipam_container removes every container the plugin may be running
+# as, single or HA. It covers both so that switching a running environment
+# between the two modes does not leave the other mode's containers behind,
+# holding the name or the published port.
+cleanup_ipam_container() {
+  local base="${IPAM_CONTAINER:-plexus-ipam}"
+  local container
+  for container in "$base" "${base}-a" "${base}-b" "${base}-db"; do
+    if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
+      echo "Removing external IPAM container ${container}..."
+      $OCI_BIN rm -f "$container" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# ipam_containers prints the names of the running plugin containers, so
+# callers that dump logs do not have to know which mode is in use.
+ipam_containers() {
+  local base="${IPAM_CONTAINER:-plexus-ipam}"
+  local container
+  for container in "$base" "${base}-a" "${base}-b" "${base}-db"; do
+    if $OCI_BIN ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container"; then
+      echo "$container"
+    fi
+  done
 }
 
 deploy_plexus_controller() {
@@ -463,9 +953,27 @@ deploy_plexus_controller() {
     vtep_json=$(printf ',"%s"' "${vtep_cidrs[@]}")
     helm_args+=(--set-json "ovnKubernetes.vtepCIDRs=[${vtep_json:1}]")
   fi
+  if [ -n "${EXTERNAL_IPAM_URL:-}" ]; then
+    helm_args+=(
+      --set "ovnKubernetes.externalIPAM.name=${EXTERNAL_IPAM_NAME:-atlas-ipam-dev}"
+      --set "ovnKubernetes.externalIPAM.url=${EXTERNAL_IPAM_URL}"
+      --set "ovnKubernetes.externalIPAM.timeoutSeconds=${EXTERNAL_IPAM_TIMEOUT:-5}"
+    )
+    if [ -n "$IPAM_CA_PEM" ]; then
+      # Travels in the CUDN so every cluster verifies the same server;
+      # client credentials deliberately do not, they are per-cluster.
+      helm_args+=(--set-string "ovnKubernetes.externalIPAM.caBundle=${IPAM_CA_PEM}")
+    fi
+  fi
 
   echo "Installing Plexus via Helm into ${cluster_name}..."
   KUBECONFIG="$kubeconfig" helm upgrade --install plexus "${PLEXUS_DIR}/helm/plexus" "${helm_args[@]}"
+
+  # The image tag is stable across runs (imagePullPolicy: Never + kind load),
+  # so a re-run that loaded new image content must force the deployment to
+  # pick it up; otherwise the previous pod keeps serving the old binary.
+  KUBECONFIG="$kubeconfig" kubectl -n plexus-system rollout restart \
+      deployment/plexus-controller 2>/dev/null || true
 
   echo "Waiting for Plexus controller..."
   if ! KUBECONFIG="$kubeconfig" kubectl rollout status \
@@ -518,9 +1026,18 @@ cleanup_external_frr() {
 
 delete_docker_network() {
   local name=$1
-  if $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
-    echo "Removing Docker network ${name}..."
-    $OCI_BIN network rm "$name" 2>/dev/null || true
+  if ! $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
+    return
+  fi
+  echo "Removing Docker network ${name}..."
+  # A network with active endpoints cannot be removed; disconnect whatever
+  # is still attached (leftover containers from a failed run) first.
+  local ep
+  for ep in $($OCI_BIN network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$name" 2>/dev/null); do
+    $OCI_BIN network disconnect "$name" "$ep" 2>/dev/null || true
+  done
+  if ! $OCI_BIN network rm "$name" 2>/dev/null; then
+    echo "Warning: could not remove Docker network ${name}; remove it manually: ${OCI_BIN} network rm ${name}" >&2
   fi
 }
 
