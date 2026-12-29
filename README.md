@@ -59,6 +59,7 @@ make docker-build
 ## Documentation
 
 - [CLI Reference](docs/cli.md) — full command reference for `plexus` / `kubectl plexus`
+- [External IPAM Demo](docs/demo.md) — architecture, environment, and tests for the stretched L2 CUDN with external IPAM and CockroachDB
 
 ## Design
 
