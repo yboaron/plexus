@@ -787,10 +787,19 @@ deploy_ipam_ha_stack() {
 
   # The replicas have no retry on their first connection, so wait for the
   # database to accept one rather than letting them exit.
+  #
+  # Probe over TCP, not the Unix socket. The postgres entrypoint runs a
+  # temporary server while it executes initdb, and that server deliberately
+  # sets listen_addresses='' -- it is reachable on the socket and nowhere
+  # else, precisely so nothing connects before initialisation finishes. A
+  # socket probe therefore reports ready during a window when the TCP port
+  # the replicas dial is still refusing, and whichever replica starts inside
+  # that window exits on "connection refused" and never comes back.
   local ready=""
   local i
   for i in $(seq 1 60); do
-    if $OCI_BIN exec "$db" pg_isready -U atlas -d atlas >/dev/null 2>&1; then
+    if $OCI_BIN exec "$db" pg_isready -h 127.0.0.1 -p 5432 -U atlas -d atlas \
+         >/dev/null 2>&1; then
       ready=1
       break
     fi
