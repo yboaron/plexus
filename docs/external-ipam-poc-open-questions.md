@@ -1,13 +1,14 @@
 # External IPAM PoC — Open Questions and Design Comments
 
-**Status:** Living document · **Date:** 2026-12-21
-**Scope:** The stretched-L2-CUDN external IPAM demo (see
-[cockroachdb-vpc-poc-plan.md](cockroachdb-vpc-poc-plan.md) for the plan).
-Companion to [external-ipam-poc.md](external-ipam-poc.md) (runbook).
+**Status:** Living document · **Date:** 2026-12-30
+**Scope:** The stretched-L2-CUDN external IPAM demo — see
+[demo.md](demo.md) for how it runs.
 
 Questions here are things we know we must answer before the OCP phase or
 before contributing upstream. Each carries context, a proposed direction,
-and where it should be resolved.
+and where it should be resolved. Questions are deleted once their answer
+is verified in this branch; the reasoning survives in the verify scripts,
+the commits, and demo.md.
 
 **Scope boundary.** These are cross-cutting: answering them needs OVN-K,
 Plexus or the OKEP to move, not just the IPAM server. Gaps that the
@@ -21,7 +22,7 @@ addresses.
 
 ## Settled for the PoC (context for readers)
 
-- Stretched L2 CUDN across hub + one spoke; IPv4 first; one external IPAM
+- Stretched L2 CUDN across hub + two spokes; IPv4 first; one external IPAM
   instance with a flat pool per network; pool keyed by network name,
   registration per `(network, cluster)`.
 - Wire contract: the pinned OKEP-6831 OpenAPI; OVN-K is the client,
@@ -83,22 +84,26 @@ services; currently required by External IPAM"). Populate from the
 platform's identity source (fleet manager / OCP infrastructureName).
 **Resolve in:** OKEP-6831 review comment; plexus/ovnk deployment tooling.
 
-### 5. Restart reconcile (orphan release) — RESOLVED
+### 5. Certificate issuance on OCP
 
-**Q:** How are allocations of pods deleted while cluster-manager was down
-released?
-**Answer:** `ReleaseOrphans` now runs from `networkClusterController.Start`,
-after the pod and IPAMClaim informers have synced, and repeats every 10
-minutes. The live set is built from two halves —
-`PodAllocator.LiveAllocationOwners` (reusing the same NAD mapping
-`reconcile()` uses) and `IPAMClaimReconciler.LiveAllocationOwners` (the
-reservations that outlive their pods). Both fail closed: any error
-abandons the pass rather than narrowing it, because releasing against an
-incomplete set would take addresses from running pods.
-**Verified by:** `contrib/verify-restart-reconcile.sh`, which reproduces
-the exact leak window (delete a pod with cluster-manager scaled to zero)
-and asserts both that the orphan is released and that an untouched pod
-keeps its address.
+**Q:** Who issues the client certificates, and how is the CN sourced?
+**Context:** mTLS itself is done and verified
+(`contrib/verify-ipam-mtls.sh`): a valid certificate is accepted; no
+certificate and an untrusted-CA certificate bearing a real cluster's CN
+are refused at the handshake; a genuine certificate used against another
+cluster's path gets 403. What remains is deployment-specific. The CA must
+stay somewhere the clusters cannot reach: a CA shared with the clusters
+it issues for defeats the isolation, since any cluster holding the key
+can mint a certificate bearing another cluster's CN, and per-cluster CAs
+that the plugin all trusts have the same hole.
+**Direction:** The Plexus hub already runs holding credentials for every
+spoke, so it can issue centrally (cert-manager) and mirror each leaf
+Secret into its spoke, renewals included. The kind PKI is built the same
+way deliberately — one CA on the host, one leaf per cluster — so it
+rehearses that model rather than shortcutting it. CN sourcing ties to
+question 4. Follow-ups (identity allowlist on atlas, SAN URI instead of
+CN) raised upstream as comment 7 on PR #6832.
+**Resolve in:** plexus-operator design (OCP phase); see also question 4.
 
 ### 6. IPAMClaim / `owner` semantics for External networks
 
@@ -111,96 +116,21 @@ Server already implements owner-references + co-hold.
 rejection; add e2e with KubeVirt migration as stretch goal.
 **Resolve in:** ovnk branch + OKEP-6831 clarification.
 
-### 7. mTLS on both sides — RESOLVED
+### 7. atlas storage and quorum
 
-**Q:** Security model before any real deployment.
-**Answer:** atlas gained `-auth=mtls`, which takes the caller's identity
-from the client certificate's Common Name and serves TLS itself with
-`RequireAndVerifyClientCert` against `-tls-client-ca` (the CA is required,
-not optional: without it any self-signed CN would be believed). OVN-K
-presents the key pair from `--external-ipam-cert-dir`, and refuses to start
-a network whose certificate CN disagrees with `--cluster-name` rather than
-403 on every allocation. Both sides re-read the files on change, so an
-issuer can rotate without a restart; a failed reload keeps the last good
-certificate, because issuers write cert and key non-atomically.
-**Verified by:** `contrib/verify-ipam-mtls.sh` — a valid certificate is
-accepted, no certificate and an untrusted-CA certificate bearing a real
-cluster's CN are both refused at the handshake, and a genuine certificate
-used against another cluster's path gets 403.
-**Still deployment-specific:** who issues the certificates on OCP, and
-how the CN is sourced (see question 4).
+**Q:** PostgreSQL or etcd, and what is the DR story?
+**Context:** The HA topology is done and verified
+(`contrib/verify-ipam-ha.sh`): PostgreSQL store behind the existing
+`Store` interface, a lease row in that database electing one active
+replica, standby answering 503 + `Retry-After` (so a Service routes only
+to the leader), failover after SIGKILL within the lease TTL with no lost
+allocations, and the new leader rebuilding its allocator from the store.
+What remains is the choice: the OKEP may settle on a dedicated quorum
+(etcd), and DR differs between the two (PostgreSQL backups vs etcd
+snapshots).
+**Resolve in:** OKEP-6831 outcome; atlas-ipam-dev repo.
 
-The issuance model is not a detail. A CA shared with the clusters it
-issues for defeats the isolation: any cluster holding the key can mint a
-certificate bearing another cluster's CN, and the plugin — which verifies
-the chain and reads the CN — will accept it. Per-cluster CAs that the
-plugin all trusts have the same hole. So the client CA must stay somewhere
-the clusters cannot reach, and each cluster must receive only its own leaf.
-
-For Plexus that falls out naturally: the controller already runs on the hub
-holding credentials for every spoke, so the hub can issue centrally (via
-cert-manager) and mirror each leaf Secret into its spoke, renewals
-included. The kind PKI is built the same way deliberately — one CA on the
-host, one leaf per cluster — so it rehearses the OCP model rather than
-shortcutting it.
-
-**Follow-ups worth doing before OCP:** an identity allowlist on atlas
-(`-auth-mtls-allowed-clusters`), so a mis-issued certificate from a trusted
-CA still fails; and, longer term, moving the identity to a SAN URI, since
-X.509 name constraints apply to SANs and not to the Common Name. Raised
-upstream as comment 7 on PR #6832.
-
-### 8. atlas HA and storage — RESOLVED
-
-**Q:** Production topology for the IPAM service itself.
-**Context:** PoC was a single replica + SQLite. The KEP describes the target
-as "2+ **stateless** replicas", and that word turned out to be the thing to
-correct: the service is not stateless. Its allocator holds the free-address
-set in memory, rebuilt by replaying the store at startup, and allocates
-under a process-local lock. Two replicas serving concurrently would each
-hand out the next free address from their own copy. The unique
-`(network, ip)` constraint would reject the second write, but the loser's
-in-memory state is then wrong. So **leader election is a correctness
-requirement, not an availability feature** — worth saying explicitly in the
-OKEP, since "stateless replicas" invites an implementation that is not safe.
-
-**Resolution:** PostgreSQL store behind the existing `Store` interface, plus
-a lease row in that same database electing one active replica.
-- A shared `dialect` layer keeps SQLite and PostgreSQL one implementation,
-  so a fix cannot land in only one.
-- The lease is a DB row rather than a Kubernetes `Lease`: the database is
-  already a hard dependency so this adds none, it avoids client-go, and it
-  keeps the plugin deployable outside Kubernetes as the OKEP assumes.
-- A replica that cannot renew **steps down** rather than retrying. Serving
-  writes while unable to prove it holds the lease is the one outcome that
-  breaks the single-writer guarantee.
-- A new leader builds a **fresh** allocator. `Service.rebuild()` is not
-  idempotent — replaying the store onto an allocator that already holds
-  those addresses fails — and this is the path a replica that led before
-  takes on re-acquiring.
-- A standby answers 503 + `Retry-After` to everything including
-  `/v1/status`, which makes an ordinary health check leader-aware, so a
-  `Service` routes only to the live replica.
-
-**Verified:** `contrib/verify-ipam-ha.sh` against PostgreSQL + two replicas
-+ a load balancer; `contrib/ipam-ha-standalone.sh` runs it without a
-cluster. Failover after SIGKILL completes within the lease TTL with no lost
-allocations, and the new leader's allocator is rebuilt (it does not re-hand
-out an address already in use).
-
-**Worth noting on the way:** concurrent `CREATE TABLE IF NOT EXISTS` from
-two replicas starting together is **not** safe in PostgreSQL — the
-existence check and the catalogue insert are separate steps, so the loser
-dies on a duplicate key in `pg_type_typname_nsp_index`. This is exactly
-what a `Deployment` rollout does, and it crash-looped a replica until a
-schema advisory lock was added. Any other service adopting the "each
-replica applies the schema at startup" pattern has the same bug.
-
-**Still open:** etcd instead of PostgreSQL if the KEP settles on a dedicated
-quorum; DR (PostgreSQL backups vs etcd snapshots).
-**Resolve in:** atlas-ipam-dev repo.
-
-### 9. Orphan reclamation for decommissioned clusters
+### 8. Orphan reclamation for decommissioned clusters
 
 **Q:** What cleans allocations of a cluster that never comes back?
 **Context:** OKEP leaves it TBD (background sweep after grace vs admin
@@ -209,7 +139,7 @@ force-wipe). Restart reconcile only covers clusters that return.
 sweeper later if needed.
 **Resolve in:** atlas-ipam-dev + OKEP comment.
 
-### 10. Registration / pool operations API
+### 9. Registration / pool operations API
 
 **Q:** How does an operator see which clusters registered a pool?
 **Context:** No such read exists; `/v1/status` shows only per-pool
@@ -219,7 +149,7 @@ list calls.
 authorization class vs workload APIs).
 **Resolve in:** atlas-ipam-dev; possibly OKEP comment.
 
-### 11. IPAM health visibility
+### 10. IPAM health visibility
 
 **Q:** How does a user see that allocation is broken?
 **Context:** A failed plugin surfaces only as pods stuck in
@@ -229,7 +159,7 @@ NAD/EVPN/RA but not IPAM.
 metrics on both sides.
 **Resolve in:** ovnk branch + atlas.
 
-### 12. OCP deployment model
+### 11. OCP deployment model
 
 **Q:** How does the whole stack install on real clusters?
 **Context:** CNO manages OVN-K on OCP; EVPN/RA/External IPAM availability
@@ -239,14 +169,14 @@ run as a component managed by plexus-operator.
 deployment risk); plexus-operator owns CRDs+controller+atlas component.
 **Resolve in:** OCP-phase planning (clusters expected ~6-10 weeks out).
 
-### 13. IPv6 / dual-stack pools
+### 12. IPv6 / dual-stack pools
 
 **Q:** Stretched dual-stack subnet support.
 **Context:** PoC is IPv4-only; the atlas data model is dual-stack-ready;
 OVN-K side needs IPv6 EVPN validation (Type-2 routes, ND suppression).
 **Resolve in:** ovnk branch + atlas tests.
 
-### 14. Cross-cluster DNS on OCP
+### 13. Cross-cluster DNS on OCP
 
 **Q:** How is the clusterset zone served on real OCP clusters?
 **Context:** kind/vanilla clusters: the script patches the coredns
@@ -289,7 +219,7 @@ Lighthouse.
 **Resolve in:** plexus OCP-phase installer; possible upstream comment on
 OKEP-6641 (PR #6642) and on PR #6794.
 
-### 15. Deferred demo scope (not forgotten)
+### 14. Deferred demo scope (not forgotten)
 
 - L3 CUDNs within one AND (inter-subnet route leaking) — needs the OVN-K
   wildcard route-target export fix (`*:N` is import-only in FRR) and the

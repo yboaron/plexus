@@ -325,7 +325,7 @@ own address, which also makes a restart onto a new address safe.
 > Patching CoreDNS by hand is a stand-in for a service-discovery controller
 > and is the one piece that is not production shape; `register_dns` /
 > `unregister_dns` are the seam. See
-> [open questions](external-ipam-poc-open-questions.md) §14.
+> [open questions](external-ipam-poc-open-questions.md) §13.
 
 ## 7. How a cluster proves who it is (mTLS)
 
